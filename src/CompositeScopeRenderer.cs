@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using SkiaSharp;
 
 namespace SkiaScope;
@@ -99,11 +100,36 @@ public sealed class CompositeScopeRenderer : IScopeRenderer
     /// <exception cref="ArgumentNullException">Thrown if canvas is null.</exception>
     public void Render(SKCanvas canvas, SKRect bounds)
     {
+        Render(canvas, bounds, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// Renders all enabled child layers in z-order, observing a cancellation token.
+    /// The token is checked before each child is rendered, so no further children are drawn once it is cancelled.
+    /// Children that accept a token (such as <see cref="OscilloscopeRenderer"/>) receive it directly.
+    /// </summary>
+    /// <param name="canvas">The canvas to render to.</param>
+    /// <param name="bounds">The bounds within which to render.</param>
+    /// <param name="cancellationToken">A token to observe between child renders.</param>
+    /// <exception cref="ArgumentNullException">Thrown if canvas is null.</exception>
+    /// <exception cref="OperationCanceledException">Thrown if cancellation is requested before a child is rendered.</exception>
+    public void Render(SKCanvas canvas, SKRect bounds, CancellationToken cancellationToken)
+    {
         ArgumentNullException.ThrowIfNull(canvas);
 
         foreach (var layer in _layers.Where(l => l.IsEnabled))
         {
-            layer.Renderer.Render(canvas, bounds);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (layer.Renderer is OscilloscopeRenderer oscilloscope)
+            {
+                // RenderAsync completes synchronously (SkiaSharp is synchronous), so GetResult does not block.
+                oscilloscope.RenderAsync(canvas, bounds, cancellationToken).GetAwaiter().GetResult();
+            }
+            else
+            {
+                layer.Renderer.Render(canvas, bounds);
+            }
         }
     }
 
