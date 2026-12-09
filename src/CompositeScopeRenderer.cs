@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using SkiaSharp;
 
 namespace SkiaScope;
@@ -24,6 +27,7 @@ public sealed class CompositeScopeRenderer : IScopeRenderer
     }
 
     private readonly List<Layer> _layers = new();
+    private readonly ILogger<CompositeScopeRenderer> _logger;
     private ScopeTheme _theme;
     private int _sampleRate;
 
@@ -45,11 +49,27 @@ public sealed class CompositeScopeRenderer : IScopeRenderer
     /// <exception cref="ArgumentNullException">Thrown if theme or options is null.</exception>
     /// <exception cref="CompositeScopeOptionsException">Thrown if the options fail validation. The exception lists every violation.</exception>
     public CompositeScopeRenderer(ScopeTheme theme, CompositeScopeOptions options)
+        : this(theme, options, null)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="CompositeScopeRenderer"/> class with the given options and logger.
+    /// </summary>
+    /// <param name="theme">The initial theme to apply to this renderer and all its children.</param>
+    /// <param name="options">The startup options. They are validated before the renderer is created.</param>
+    /// <param name="logger">
+    /// The logger for frame timing (Debug) and child renderer failures (Warning). Null disables logging.
+    /// </param>
+    /// <exception cref="ArgumentNullException">Thrown if theme or options is null.</exception>
+    /// <exception cref="CompositeScopeOptionsException">Thrown if the options fail validation. The exception lists every violation.</exception>
+    public CompositeScopeRenderer(ScopeTheme theme, CompositeScopeOptions options, ILogger<CompositeScopeRenderer>? logger)
     {
         _theme = theme ?? throw new ArgumentNullException(nameof(theme));
         ArgumentNullException.ThrowIfNull(options);
         options.EnsureValid();
         Options = options;
+        _logger = logger ?? NullLogger<CompositeScopeRenderer>.Instance;
     }
 
     /// <summary>
@@ -117,20 +137,33 @@ public sealed class CompositeScopeRenderer : IScopeRenderer
     {
         ArgumentNullException.ThrowIfNull(canvas);
 
+        long startTimestamp = Stopwatch.GetTimestamp();
+        CompositeScopeRendererLog.FrameRenderStarted(_logger, _layers.Count);
+
         foreach (var layer in _layers.Where(l => l.IsEnabled))
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (layer.Renderer is OscilloscopeRenderer oscilloscope)
+            try
             {
-                // RenderAsync completes synchronously (SkiaSharp is synchronous), so GetResult does not block.
-                oscilloscope.RenderAsync(canvas, bounds, cancellationToken).GetAwaiter().GetResult();
+                if (layer.Renderer is OscilloscopeRenderer oscilloscope)
+                {
+                    // RenderAsync completes synchronously (SkiaSharp is synchronous), so GetResult does not block.
+                    oscilloscope.RenderAsync(canvas, bounds, cancellationToken).GetAwaiter().GetResult();
+                }
+                else
+                {
+                    layer.Renderer.Render(canvas, bounds);
+                }
             }
-            else
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                layer.Renderer.Render(canvas, bounds);
+                CompositeScopeRendererLog.ChildRendererFailed(_logger, layer.Renderer.GetType().Name, ex);
+                throw;
             }
         }
+
+        CompositeScopeRendererLog.FrameRenderFinished(_logger, Stopwatch.GetElapsedTime(startTimestamp).TotalMilliseconds);
     }
 
     /// <summary>
