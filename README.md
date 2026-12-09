@@ -241,3 +241,20 @@ renderer.PushSamples(new float[] { 1.0f, 2.0f, 3.0f });
 renderer.Render();
 ```
 
+
+## Benchmarks
+
+`benchmarks/SkiaScope.Benchmarks` is a [BenchmarkDotNet](https://benchmarkdotnet.org) project. It measures `SpectrogramRenderer.Render` for one 1024x256 frame at FFT sizes 512, 1024 and 4096, with `MemoryDiagnoser` enabled so allocations per call are reported. The repository has no `SpectrumRenderer` type; `SpectrogramRenderer` is the renderer that draws FFT spectra.
+
+Run from the repository root, always in Release:
+
+```bash
+dotnet run -c Release --project benchmarks/SkiaScope.Benchmarks -- --filter "*SpectrogramRender*"
+```
+
+`BenchmarkSwitcher` handles the arguments. Without `--filter` it prints the list of benchmarks and asks which to run. Useful flags:
+
+- `--job short` runs a quick, low-precision pass (about 20 seconds per FFT size on the development machine; useful as a smoke test, not for comparing numbers).
+- `--exporters json markdown` writes reports to `BenchmarkDotNet.Artifacts/results/`, relative to the directory you run `dotnet run` from (the repository root in the command above). The folder is git-ignored.
+
+Do not benchmark in Debug; BenchmarkDotNet refuses to use Debug output for results.

@@ -1,0 +1,6 @@
+<Solution>
+  <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/SkiaScope.Benchmarks/SkiaScope.Benchmarks.csproj" />
+  </Folder>
+  <Project Path="skia-scope.csproj" />
+</Solution>
