@@ -21,6 +21,7 @@ public sealed class OscilloscopeRenderer : IScopeRenderer
     private ITrigger? _triggerStrategy;
     private bool _enableEdgeAlignment = false;
     private EdgeTrigger _edgeAlignmentTrigger = new(0.0f, 0.1f, 0);
+    private int _sampleRate;
 
     /// <summary>
     /// Gets or sets the number of points to display.
@@ -130,9 +131,18 @@ public sealed class OscilloscopeRenderer : IScopeRenderer
     }
 
     /// <summary>
-    /// Gets or sets the sample rate of the audio data.
+    /// Gets or sets the sample rate of the audio data, in Hz.
     /// </summary>
-    public int SampleRate { get; set; }
+    /// <exception cref="ArgumentOutOfRangeException">Thrown if value is zero or negative.</exception>
+    public int SampleRate
+    {
+        get => _sampleRate;
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(value);
+            _sampleRate = value;
+        }
+    }
 
     /// <summary>
     /// Initializes a new instance of the <see cref="OscilloscopeRenderer"/> class.
@@ -225,11 +235,20 @@ public sealed class OscilloscopeRenderer : IScopeRenderer
     /// <param name="canvas">The canvas to render to.</param>
     /// <param name="bounds">The bounds within which to render.</param>
     /// <exception cref="ArgumentNullException">Thrown if canvas is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown if bounds width or height is zero, negative or NaN.</exception>
     public void Render(SKCanvas canvas, SKRect bounds)
     {
-        if (canvas is null)
+        ArgumentNullException.ThrowIfNull(canvas);
+
+        // Written as "!(x > 0)" so that NaN is rejected as well.
+        if (!(bounds.Width > 0))
         {
-            throw new ArgumentNullException(nameof(canvas));
+            throw new ArgumentOutOfRangeException(nameof(bounds), bounds.Width, "Bounds width must be a positive number.");
+        }
+
+        if (!(bounds.Height > 0))
+        {
+            throw new ArgumentOutOfRangeException(nameof(bounds), bounds.Height, "Bounds height must be a positive number.");
         }
 
         if (bounds.Width < 1 || bounds.Height < 1)

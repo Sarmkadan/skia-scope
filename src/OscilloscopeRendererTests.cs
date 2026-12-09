@@ -14,7 +14,107 @@ public static class OscilloscopeRendererTests
         TestPushSamplesWithNaN();
         TestCancellationObserved();
         TestAsyncEqualsSync();
+        TestRenderRejectsNullCanvas();
+        TestRenderRejectsNonPositiveWidth();
+        TestRenderRejectsNonPositiveHeight();
+        TestRenderRejectsNaNBounds();
+        TestSampleRateRejectsZeroAndNegative();
+        TestSampleRateAcceptsPositive();
         Console.WriteLine("Tests completed successfully.");
+    }
+
+    private static void ExpectThrows<TException>(Action action, string caseName) where TException : Exception
+    {
+        try
+        {
+            action();
+        }
+        catch (TException)
+        {
+            Console.WriteLine($" ✓ {caseName} throws {typeof(TException).Name}");
+            return;
+        }
+
+        throw new Exception($"{caseName}: expected {typeof(TException).Name} but no exception was thrown.");
+    }
+
+    private static void TestRenderRejectsNullCanvas()
+    {
+        Console.WriteLine(" Testing Render with null canvas...");
+        var renderer = new OscilloscopeRenderer(new ScopeTheme());
+        ExpectThrows<ArgumentNullException>(
+            () => renderer.Render(null!, new SKRect(0, 0, 100, 100)),
+            "Render(null canvas)");
+    }
+
+    private static void TestRenderRejectsNonPositiveWidth()
+    {
+        Console.WriteLine(" Testing Render with non-positive width...");
+        var renderer = new OscilloscopeRenderer(new ScopeTheme());
+        using var bitmap = new SKBitmap(100, 100);
+        using var canvas = new SKCanvas(bitmap);
+
+        ExpectThrows<ArgumentOutOfRangeException>(
+            () => renderer.Render(canvas, new SKRect(0, 0, 0, 100)),
+            "Render(width = 0)");
+        ExpectThrows<ArgumentOutOfRangeException>(
+            () => renderer.Render(canvas, new SKRect(0, 0, -5, 100)),
+            "Render(width = -5)");
+    }
+
+    private static void TestRenderRejectsNonPositiveHeight()
+    {
+        Console.WriteLine(" Testing Render with non-positive height...");
+        var renderer = new OscilloscopeRenderer(new ScopeTheme());
+        using var bitmap = new SKBitmap(100, 100);
+        using var canvas = new SKCanvas(bitmap);
+
+        ExpectThrows<ArgumentOutOfRangeException>(
+            () => renderer.Render(canvas, new SKRect(0, 0, 100, 0)),
+            "Render(height = 0)");
+        ExpectThrows<ArgumentOutOfRangeException>(
+            () => renderer.Render(canvas, new SKRect(0, 0, 100, -5)),
+            "Render(height = -5)");
+    }
+
+    private static void TestRenderRejectsNaNBounds()
+    {
+        Console.WriteLine(" Testing Render with NaN bounds...");
+        var renderer = new OscilloscopeRenderer(new ScopeTheme());
+        using var bitmap = new SKBitmap(100, 100);
+        using var canvas = new SKCanvas(bitmap);
+
+        ExpectThrows<ArgumentOutOfRangeException>(
+            () => renderer.Render(canvas, new SKRect(0, 0, float.NaN, 100)),
+            "Render(width = NaN)");
+        ExpectThrows<ArgumentOutOfRangeException>(
+            () => renderer.Render(canvas, new SKRect(0, 0, 100, float.NaN)),
+            "Render(height = NaN)");
+    }
+
+    private static void TestSampleRateRejectsZeroAndNegative()
+    {
+        Console.WriteLine(" Testing SampleRate with zero and negative values...");
+        var renderer = new OscilloscopeRenderer(new ScopeTheme());
+
+        ExpectThrows<ArgumentOutOfRangeException>(() => renderer.SampleRate = 0, "SampleRate = 0");
+        ExpectThrows<ArgumentOutOfRangeException>(() => renderer.SampleRate = -44100, "SampleRate = -44100");
+        if (renderer.SampleRate != 0)
+        {
+            throw new Exception("Rejected SampleRate assignment must not change the stored value.");
+        }
+    }
+
+    private static void TestSampleRateAcceptsPositive()
+    {
+        Console.WriteLine(" Testing SampleRate with a positive value...");
+        var renderer = new OscilloscopeRenderer(new ScopeTheme()) { SampleRate = 48000 };
+        if (renderer.SampleRate != 48000)
+        {
+            throw new Exception($"Expected SampleRate 48000 but got {renderer.SampleRate}.");
+        }
+
+        Console.WriteLine(" ✓ Positive SampleRate is accepted");
     }
 
     private static void TestPushSamplesWithNaN()
