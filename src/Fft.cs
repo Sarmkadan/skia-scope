@@ -151,7 +151,9 @@ public sealed class Fft
         // Apply window function to input samples
         ApplyWindow(samples, _realBuffer.AsSpan(0, Size));
 
-        // Perform FFT in‑place on the real buffer (imaginary starts as zero)
+        // Perform FFT in‑place on the real buffer. The imaginary input must be zero on every call:
+        // the buffer is reused across calls, so clear it explicitly.
+        _imaginaryBuffer.AsSpan(0, Size).Clear();
         Transform(_realBuffer, _imaginaryBuffer);
 
         // Compute magnitudes

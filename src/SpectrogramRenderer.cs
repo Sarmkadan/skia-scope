@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Diagnostics;
 using System.Globalization;
 using SkiaSharp;
@@ -25,6 +26,24 @@ public sealed class SpectrogramRenderer : IScopeRenderer
     private float _timeScale = 1.0f;
     private float _alphaFalloff = 0.98f;
     private int _magnitudeBins;
+
+    /// <summary>
+    /// Cached FFT engine for the current FftSize/FftWindow. Reset to null whenever either changes.
+    /// </summary>
+    private Fft? _fft;
+
+    // Cached native paints. Their colour/stroke state is set before each use, so they are reused
+    // across frames instead of being allocated per bin or per frame.
+    private readonly SKPaint _clearPaint = new() { Color = SKColors.Transparent, Style = SKPaintStyle.Fill };
+    private readonly SKPaint _columnPaint = new() { Style = SKPaintStyle.Fill, IsAntialias = false };
+    private readonly SKPaint _cellPaint = new() { Style = SKPaintStyle.Fill, IsAntialias = true };
+    private readonly SKPaint _gridLinePaint = new() { Style = SKPaintStyle.Stroke, IsAntialias = true };
+    private readonly SKPaint _gridMarkerPaint = new()
+    {
+        Style = SKPaintStyle.Stroke,
+        IsAntialias = true,
+        PathEffect = SKPathEffect.CreateDash(new float[] { 5, 5 }, 0)
+    };
 
     /// <summary>
     /// Persistent bitmap that stores the entire spectrogram history.
@@ -88,6 +107,7 @@ public sealed class SpectrogramRenderer : IScopeRenderer
             {
                 int oldFftSize = _fftSize;
                 _fftSize = value;
+                _fft = null;
                 _magnitudeBins = _fftSize / 2 + 1;
                 Action<string>? diagnosticMessage = DiagnosticMessage;
                 if (diagnosticMessage != null)
@@ -118,6 +138,7 @@ public sealed class SpectrogramRenderer : IScopeRenderer
             {
                 FftWindow oldWindow = _fftWindow;
                 _fftWindow = value;
+                _fft = null;
                 Action<string>? diagnosticMessage = DiagnosticMessage;
                 if (diagnosticMessage != null)
                 {
@@ -375,8 +396,7 @@ public sealed class SpectrogramRenderer : IScopeRenderer
 
             // Clear the rightmost column (will be overwritten by new column)
             // Using a simple rectangle fill is faster than a bitmap operation for clearing
-            using var clearPaint = new SKPaint { Color = SKColors.Transparent, Style = SKPaintStyle.Fill };
-            _spectrogramCanvas.DrawRect(_spectrogramBitmap.Width - 1, 0, 1, _spectrogramBitmap.Height, clearPaint);
+            _spectrogramCanvas.DrawRect(_spectrogramBitmap.Width - 1, 0, 1, _spectrogramBitmap.Height, _clearPaint);
 
             // Copy all columns left by one pixel in a single efficient operation
             // We draw from right to left to avoid overwriting source pixels before they're copied
@@ -417,30 +437,19 @@ public sealed class SpectrogramRenderer : IScopeRenderer
             return;
         }
 
+        // Apply alpha based on age (older columns are more transparent).
+        // New columns are fully opaque, older ones fade according to AlphaFalloff.
+        // The column at position x should be fully opaque (ageRatio = 0);
+        // columns to the left are older and should fade. The alpha is constant for the column.
+        float ageRatio = (float)x / _spectrogramBitmap.Width;
+        byte alpha = (byte)(255 * MathF.Pow(AlphaFalloff, ageRatio));
+
         // Draw each frequency bin as a vertical rectangle
         for (int bin = 0; bin < _magnitudeBins; bin++)
         {
-            float magnitude = magnitudes[bin];
-
             // Map magnitude to color using the color map
-            SKColor color = _colorMap.Map(magnitude);
-
-            // Apply alpha based on age (older columns are more transparent)
-            // New columns are fully opaque, older ones fade according to AlphaFalloff
-            // The column at position x should be fully opaque (ageRatio = 0)
-            // Columns to the left are older and should fade
-            float ageRatio = (float)x / _spectrogramBitmap.Width;
-            byte alpha = (byte)(255 * MathF.Pow(AlphaFalloff, ageRatio));
-            color = color.WithAlpha(alpha);
-
-            using var paint = new SKPaint
-            {
-                Color = color,
-                Style = SKPaintStyle.Fill,
-                IsAntialias = false
-            };
-
-            _spectrogramCanvas.DrawRect(x, bin, 1, 1, paint);
+            _columnPaint.Color = _colorMap.Map(magnitudes[bin]).WithAlpha(alpha);
+            _spectrogramCanvas.DrawRect(x, bin, 1, 1, _columnPaint);
         }
     }
 
@@ -462,36 +471,42 @@ public sealed class SpectrogramRenderer : IScopeRenderer
             return;
         }
 
-        // Compute magnitude spectrum using FFT
-        var fft = new Fft(FftSize, FftWindow);
-        float[] magnitudes = fft.ComputeMagnitudeSpectrum(samples);
+        // Reuse the FFT engine (twiddles and window coefficients) across frames
+        _fft ??= new Fft(FftSize, FftWindow);
 
-        // Convert to dB scale
-        Span<float> dbMagnitudes = stackalloc float[magnitudes.Length];
-        for (int i = 0; i < magnitudes.Length; i++)
+        // Rent the magnitude scratch buffer instead of allocating one per frame
+        int bins = _magnitudeBins;
+        float[] rented = ArrayPool<float>.Shared.Rent(bins);
+        try
         {
-            // Convert magnitude to dB: 20 * log10(magnitude)
-            // Add small epsilon to avoid log(0)
-            float magnitude = Math.Max(magnitudes[i], float.Epsilon);
-            dbMagnitudes[i] = 20f * MathF.Log10(magnitude);
-        }
+            Span<float> magnitudes = rented.AsSpan(0, bins);
+            _fft.ComputeMagnitudeSpectrum(samples, magnitudes);
 
-        // Normalize dB values to [0, 1] range for color mapping
-        Span<float> normalizedMagnitudes = stackalloc float[_magnitudeBins];
-        for (int i = 0; i < _magnitudeBins; i++)
+            // Convert to dB and normalize to [0, 1] for color mapping in one pass
+            Span<float> normalizedMagnitudes = stackalloc float[bins];
+            for (int i = 0; i < bins; i++)
+            {
+                // Add small epsilon to avoid log(0); dB = 20 * log10(magnitude)
+                float magnitude = Math.Max(magnitudes[i], float.Epsilon);
+                float db = 20f * MathF.Log10(magnitude);
+
+                // Normalize from [MinDb, MaxDb] to [0, 1]
+                normalizedMagnitudes[i] = Math.Clamp((db - MinDb) / (MaxDb - MinDb), 0f, 1f);
+            }
+
+            // Write magnitude column to buffer
+            _magnitudeBuffer.Write(normalizedMagnitudes);
+
+            // Write time marker (always 1.0 to track time progression)
+            _timeBuffer.Write(stackalloc float[] { 1.0f });
+
+            // Update the persistent spectrogram bitmap using bitmap shifting
+            UpdateBitmapColumn(normalizedMagnitudes);
+        }
+        finally
         {
-            // Normalize from [MinDb, MaxDb] to [0, 1]
-            normalizedMagnitudes[i] = Math.Clamp((dbMagnitudes[i] - MinDb) / (MaxDb - MinDb), 0f, 1f);
+            ArrayPool<float>.Shared.Return(rented);
         }
-
-        // Write magnitude column to buffer
-        _magnitudeBuffer.Write(normalizedMagnitudes);
-
-        // Write time marker (always 1.0 to track time progression)
-        _timeBuffer.Write(stackalloc float[] { 1.0f });
-
-        // Update the persistent spectrogram bitmap using bitmap shifting
-        UpdateBitmapColumn(normalizedMagnitudes);
     }
 
     /// <summary>
@@ -614,6 +629,8 @@ public sealed class SpectrogramRenderer : IScopeRenderer
         float columnWidth = bounds.Width / columnsToRender;
 
         // Draw spectrogram columns from oldest to newest (right to left)
+        float binHeight = bounds.Height / _magnitudeBins;
+        Span<float> magnitudes = stackalloc float[_magnitudeBins];
         for (int col = 0; col < columnsToRender; col++)
         {
             // Calculate starting position in buffer (oldest columns first)
@@ -621,7 +638,6 @@ public sealed class SpectrogramRenderer : IScopeRenderer
             int magnitudeStart = bufferIndex * _magnitudeBins;
 
             // Read magnitude column from buffer by reading the latest columns
-            Span<float> magnitudes = stackalloc float[_magnitudeBins];
             ReadColumnAt(magnitudeStart, magnitudes);
 
             // Calculate column X position (right to left)
@@ -635,12 +651,13 @@ public sealed class SpectrogramRenderer : IScopeRenderer
                 continue;
             }
 
-            // Draw each frequency bin as a vertical rectangle
-            float binHeight = bounds.Height / _magnitudeBins;
+            // Apply alpha based on age (older columns are more transparent); constant per column
+            float ageRatio = (float)col / columnsToRender;
+            byte alpha = (byte)(255 * MathF.Pow(AlphaFalloff, ageRatio * 10));
 
+            // Draw each frequency bin as a vertical rectangle
             for (int bin = 0; bin < _magnitudeBins; bin++)
             {
-                float magnitude = magnitudes[bin];
                 float yTop = bounds.Bottom - ((bin + 1) * binHeight);
                 float yBottom = bounds.Bottom - (bin * binHeight);
 
@@ -654,22 +671,9 @@ public sealed class SpectrogramRenderer : IScopeRenderer
                     continue;
                 }
 
-                // Map magnitude to color using the color map
-                SKColor color = _colorMap.Map(magnitude);
-
-                // Apply alpha based on age (older columns are more transparent)
-                float ageRatio = (float)col / columnsToRender;
-                byte alpha = (byte)(255 * MathF.Pow(AlphaFalloff, ageRatio * 10));
-                color = color.WithAlpha(alpha);
-
-                using var paint = new SKPaint
-                {
-                    Color = color,
-                    Style = SKPaintStyle.Fill,
-                    IsAntialias = true
-                };
-
-                canvas.DrawRect(colLeft, yTop, colRight - colLeft, yBottom - yTop, paint);
+                // Map magnitude to color using the color map, then apply the column alpha
+                _cellPaint.Color = _colorMap.Map(magnitudes[bin]).WithAlpha(alpha);
+                canvas.DrawRect(colLeft, yTop, colRight - colLeft, yBottom - yTop, _cellPaint);
             }
         }
 
@@ -719,23 +723,22 @@ public sealed class SpectrogramRenderer : IScopeRenderer
     /// <param name="bounds">The bounds within which to draw.</param>
     private void DrawSpectrogramGrid(SKCanvas canvas, SKRect bounds)
     {
+        // Grid colour and stroke width are re-read from the theme on every draw, so the cached
+        // paints always reflect the current theme state.
+        SKColor gridColor = _theme.GridColor.WithAlpha(128).ToSKColor();
+        float gridStrokeWidth = _theme.GridThickness * 0.5f;
+
         // Draw horizontal frequency lines
         float binHeight = bounds.Height / _magnitudeBins;
+        _gridLinePaint.Color = gridColor;
+        _gridLinePaint.StrokeWidth = gridStrokeWidth;
 
         for (int bin = 0; bin <= _magnitudeBins; bin++)
         {
             float y = bounds.Bottom - (bin * binHeight);
             y = Math.Clamp(y, bounds.Top, bounds.Bottom);
 
-            using var paint = new SKPaint
-            {
-                Color = _theme.GridColor.WithAlpha(128).ToSKColor(),
-                StrokeWidth = _theme.GridThickness * 0.5f,
-                IsAntialias = true,
-                Style = SKPaintStyle.Stroke
-            };
-
-            canvas.DrawLine(bounds.Left, y, bounds.Right, y, paint);
+            canvas.DrawLine(bounds.Left, y, bounds.Right, y, _gridLinePaint);
         }
 
         // Draw vertical time markers (every 64 columns or so)
@@ -743,22 +746,15 @@ public sealed class SpectrogramRenderer : IScopeRenderer
         if (timeMarkers > 0)
         {
             float markerSpacing = bounds.Width / timeMarkers;
+            _gridMarkerPaint.Color = gridColor;
+            _gridMarkerPaint.StrokeWidth = gridStrokeWidth;
 
             for (int i = 1; i < timeMarkers; i++)
             {
                 float x = bounds.Left + (i * markerSpacing);
                 x = Math.Clamp(x, bounds.Left, bounds.Right);
 
-                using var paint = new SKPaint
-                {
-                    Color = _theme.GridColor.WithAlpha(128).ToSKColor(),
-                    StrokeWidth = _theme.GridThickness * 0.5f,
-                    IsAntialias = true,
-                    Style = SKPaintStyle.Stroke,
-                    PathEffect = SKPathEffect.CreateDash(new float[] { 5, 5 }, 0)
-                };
-
-                canvas.DrawLine(x, bounds.Top, x, bounds.Bottom, paint);
+                canvas.DrawLine(x, bounds.Top, x, bounds.Bottom, _gridMarkerPaint);
             }
         }
     }
