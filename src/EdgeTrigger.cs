@@ -36,22 +36,29 @@ public sealed class EdgeTrigger : ITrigger
     /// <param name="threshold">The threshold level to cross (rising edge).</param>
     /// <param name="hysteresis">Hysteresis band width to prevent noise triggering. Default is 10% of threshold.</param>
     /// <param name="holdoffSamples">Minimum number of samples between triggers to prevent repeated triggers. Default is 0 (no holdoff).</param>
-    /// <exception cref="ArgumentException">Thrown if threshold is NaN or holdoffSamples is negative.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// Thrown if threshold is NaN or infinite, hysteresis is negative, NaN or infinite, or holdoffSamples is negative.
+    /// </exception>
     public EdgeTrigger(float threshold, float hysteresis = 0.1f, int holdoffSamples = 0)
     {
-        if (float.IsNaN(threshold))
+        if (!float.IsFinite(threshold))
         {
-            throw new ArgumentException("Threshold cannot be NaN", nameof(threshold));
+            throw new ArgumentOutOfRangeException(nameof(threshold), threshold, "Threshold must be a finite number");
+        }
+
+        if (!float.IsFinite(hysteresis) || hysteresis < 0.0f)
+        {
+            throw new ArgumentOutOfRangeException(nameof(hysteresis), hysteresis, "Hysteresis must be a finite, non-negative number");
         }
 
         if (holdoffSamples < 0)
         {
-            throw new ArgumentOutOfRangeException(nameof(holdoffSamples), "Holdoff samples cannot be negative");
+            throw new ArgumentOutOfRangeException(nameof(holdoffSamples), holdoffSamples, "Holdoff samples cannot be negative");
         }
 
-        // Clamp hysteresis to reasonable values
+        // Clamp hysteresis to half of the threshold magnitude
         _threshold = threshold;
-        _hysteresis = Math.Clamp(Math.Abs(hysteresis), 0.0f, Math.Abs(threshold) * 0.5f);
+        _hysteresis = Math.Min(hysteresis, Math.Abs(threshold) * 0.5f);
         _holdoffSamples = holdoffSamples;
     }
 
@@ -60,9 +67,14 @@ public sealed class EdgeTrigger : ITrigger
     /// </summary>
     /// <param name="signal">The input signal to analyze.</param>
     /// <returns>The index of the first rising edge crossing, or -1 if no edge found.</returns>
-    /// <exception cref="ArgumentException">Thrown if signal length is less than 2.</exception>
+    /// <exception cref="ArgumentException">Thrown if signal is empty or has fewer than 2 samples.</exception>
     public int? FindTriggerIndex(ReadOnlySpan<float> signal)
     {
+        if (signal.IsEmpty)
+        {
+            throw new ArgumentException("Signal cannot be empty", nameof(signal));
+        }
+
         if (signal.Length < 2)
         {
             throw new ArgumentException("Signal must have at least 2 samples", nameof(signal));
@@ -111,7 +123,7 @@ public sealed class EdgeTrigger : ITrigger
     /// </summary>
     /// <param name="threshold">The threshold level to cross (rising edge).</param>
     /// <returns>A new EdgeTrigger instance.</returns>
-    /// <exception cref="ArgumentException">Thrown if threshold is NaN.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown if threshold is NaN or infinite.</exception>
     public static EdgeTrigger CreateWithDefaultHysteresis(float threshold)
     {
         return new EdgeTrigger(threshold, Math.Abs(threshold) * 0.1f);
