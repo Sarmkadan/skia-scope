@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Text.Json.Serialization;
+using System.Threading;
 
 namespace SkiaScope;
 
@@ -98,6 +99,29 @@ public sealed class Fft
     /// <paramref name="samples"/> is empty (length 0).
     /// </exception>
     public float[] ComputeMagnitudeSpectrum(ReadOnlySpan<float> samples)
+        => ComputeMagnitudeSpectrum(samples, CancellationToken.None);
+
+    /// <summary>
+    /// Computes the magnitude spectrum for the given audio samples, observing a cancellation token.
+    /// </summary>
+    /// <param name="samples">
+    /// The input samples. If shorter than <see cref="Size"/> the remainder is zero‑padded;
+    /// if longer, only the first <see cref="Size"/> samples are used.
+    /// </param>
+    /// <param name="ct">
+    /// The token to observe. Checked before the transform starts and at every butterfly stage boundary.
+    /// </param>
+    /// <returns>
+    /// An array of length <c>Size / 2 + 1</c> containing the magnitude of each
+    /// non‑negative frequency bin (bin 0 is DC, the last bin is Nyquist).
+    /// </returns>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="samples"/> is empty (length 0).
+    /// </exception>
+    /// <exception cref="OperationCanceledException">
+    /// <paramref name="ct"/> was canceled. The instance's internal buffers are reset on the next call, so it remains usable.
+    /// </exception>
+    public float[] ComputeMagnitudeSpectrum(ReadOnlySpan<float> samples, CancellationToken ct)
     {
         if (samples.Length == 0)
         {
@@ -109,7 +133,7 @@ public sealed class Fft
         try
         {
             var resultSpan = rented.AsSpan(0, Size / 2 + 1);
-            ComputeMagnitudeSpectrum(samples, resultSpan);
+            ComputeMagnitudeSpectrum(samples, resultSpan, ct);
 
             // Return a correctly sized array to the caller.
             var result = new float[Size / 2 + 1];
@@ -137,6 +161,28 @@ public sealed class Fft
     /// <paramref name="samples"/> is empty (length 0) or <paramref name="magnitudes"/> is too small.
     /// </exception>
     public void ComputeMagnitudeSpectrum(ReadOnlySpan<float> samples, Span<float> magnitudes)
+        => ComputeMagnitudeSpectrum(samples, magnitudes, CancellationToken.None);
+
+    /// <summary>
+    /// Computes the magnitude spectrum into the provided output span, observing a cancellation token.
+    /// </summary>
+    /// <param name="samples">
+    /// The input samples. If shorter than <see cref="Size"/> the remainder is zero‑padded;
+    /// if longer, only the first <see cref="Size"/> samples are used.
+    /// </param>
+    /// <param name="magnitudes">
+    /// The span to write magnitude results into. Must have length of at least <c>Size / 2 + 1</c>.
+    /// </param>
+    /// <param name="ct">
+    /// The token to observe. Checked before the transform starts and at every butterfly stage boundary.
+    /// </param>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="samples"/> is empty (length 0) or <paramref name="magnitudes"/> is too small.
+    /// </exception>
+    /// <exception cref="OperationCanceledException">
+    /// <paramref name="ct"/> was canceled. <paramref name="magnitudes"/> is left unspecified.
+    /// </exception>
+    public void ComputeMagnitudeSpectrum(ReadOnlySpan<float> samples, Span<float> magnitudes, CancellationToken ct)
     {
         if (samples.Length == 0)
         {
@@ -148,13 +194,15 @@ public sealed class Fft
             throw new ArgumentOutOfRangeException(nameof(magnitudes), $"Span must have length at least {Size / 2 + 1}");
         }
 
+        ct.ThrowIfCancellationRequested();
+
         // Apply window function to input samples
         ApplyWindow(samples, _realBuffer.AsSpan(0, Size));
 
         // Perform FFT in‑place on the real buffer. The imaginary input must be zero on every call:
         // the buffer is reused across calls, so clear it explicitly.
         _imaginaryBuffer.AsSpan(0, Size).Clear();
-        Transform(_realBuffer, _imaginaryBuffer);
+        Transform(_realBuffer, _imaginaryBuffer, ct);
 
         // Compute magnitudes
         for (int i = 0; i <= Size / 2; i++)
@@ -173,6 +221,26 @@ public sealed class Fft
     /// <paramref name="real"/> or <paramref name="imaginary"/> does not have length equal to <see cref="Size"/>.
     /// </exception>
     public void Transform(Span<float> real, Span<float> imaginary)
+        => Transform(real, imaginary, CancellationToken.None);
+
+    /// <summary>
+    /// Performs an in‑place iterative radix‑2 Cooley‑Tukey FFT on the given real and
+    /// imaginary components, observing a cancellation token.
+    /// </summary>
+    /// <param name="real">The real components; overwritten with the transform's real part.</param>
+    /// <param name="imaginary">The imaginary components; overwritten with the transform's imaginary part.</param>
+    /// <param name="ct">
+    /// The token to observe. Checked before the bit‑reversal permutation and at the start of every
+    /// butterfly stage (one check per stage, never inside the butterfly loops).
+    /// </param>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="real"/> or <paramref name="imaginary"/> does not have length equal to <see cref="Size"/>.
+    /// </exception>
+    /// <exception cref="OperationCanceledException">
+    /// <paramref name="ct"/> was canceled. <paramref name="real"/> and <paramref name="imaginary"/> are
+    /// left partially transformed and must be discarded or re‑filled before further use.
+    /// </exception>
+    public void Transform(Span<float> real, Span<float> imaginary, CancellationToken ct)
     {
         if (real.Length != Size)
         {
@@ -183,6 +251,8 @@ public sealed class Fft
         {
             throw new ArgumentException($"Span must have length {Size}", nameof(imaginary));
         }
+
+        ct.ThrowIfCancellationRequested();
 
         int n = Size;
 
@@ -207,6 +277,9 @@ public sealed class Fft
         // Iterative Cooley‑Tukey butterfly using pre‑computed twiddle factors.
         for (int len = 2; len <= n; len <<= 1)
         {
+            // Stage boundary: one cheap check per stage, outside the butterfly loops.
+            ct.ThrowIfCancellationRequested();
+
             int twiddleStep = n / len;
 
             for (int i = 0; i < n; i += len)

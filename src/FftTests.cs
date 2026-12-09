@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 
 namespace SkiaScope;
 
@@ -22,6 +23,8 @@ public static class FftTests
         TestSingleSampleInput();
         TestNonPowerOfTwoLengthInput();
         TestWindowedPureToneLeakage();
+        TestPreCancelledTokenThrows();
+        TestNormalTokenMatchesNonTokenOutput();
 
         Console.WriteLine("All FftTests passed successfully.");
     }
@@ -500,5 +503,112 @@ var magnitudesBlackmanHarris = fftBlackmanHarris.ComputeMagnitudeSpectrum(sample
         }
 
         Console.WriteLine(" ✓ Windowed pure tone spectral leakage");
+    }
+
+    private static void TestPreCancelledTokenThrows()
+    {
+        Console.WriteLine(" Testing pre-cancelled token throws OperationCanceledException...");
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        var fft = new Fft(1024);
+        var samples = new float[1024];
+        samples[10] = 1.0f;
+
+        // Transform(real, imaginary, ct)
+        var real = new float[1024];
+        var imag = new float[1024];
+        AssertCanceled(() => fft.Transform(real, imag, cts.Token), "Transform");
+
+        // ComputeMagnitudeSpectrum(samples, ct) - array-returning overload
+        AssertCanceled(() => fft.ComputeMagnitudeSpectrum(samples, cts.Token), "ComputeMagnitudeSpectrum(samples, ct)");
+
+        // ComputeMagnitudeSpectrum(samples, magnitudes, ct) - span overload
+        var magnitudes = new float[fft.Size / 2 + 1];
+        AssertCanceled(() => fft.ComputeMagnitudeSpectrum(samples, magnitudes, cts.Token), "ComputeMagnitudeSpectrum(samples, magnitudes, ct)");
+
+        // The instance must remain usable after a canceled call.
+        var after = fft.ComputeMagnitudeSpectrum(samples);
+        if (after.Length != fft.Size / 2 + 1)
+        {
+            throw new Exception($"Expected {fft.Size / 2 + 1} bins after cancellation, got {after.Length}");
+        }
+
+        Console.WriteLine(" ✓ Pre-cancelled token throws OperationCanceledException");
+    }
+
+    private static void AssertCanceled(Action action, string name)
+    {
+        try
+        {
+            action();
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        throw new Exception($"{name} did not throw OperationCanceledException for a pre-cancelled token");
+    }
+
+    private static void TestNormalTokenMatchesNonTokenOutput()
+    {
+        Console.WriteLine(" Testing normal token gives identical output to non-token overload...");
+
+        foreach (var window in new[] { FftWindow.None, FftWindow.Hann, FftWindow.Hamming, FftWindow.Blackman })
+        {
+            var fft = new Fft(1024, window);
+            var random = new Random(42);
+            var samples = new float[1024];
+            for (int i = 0; i < samples.Length; i++)
+            {
+                samples[i] = (float)(random.NextDouble() * 2.0 - 1.0);
+            }
+
+            using var cts = new CancellationTokenSource();
+            var token = cts.Token;
+
+            var expected = fft.ComputeMagnitudeSpectrum(samples);
+            var actual = fft.ComputeMagnitudeSpectrum(samples, token);
+            AssertSequenceEqual(expected, actual, $"ComputeMagnitudeSpectrum(samples, ct) [{window}]");
+
+            var magnitudes = new float[fft.Size / 2 + 1];
+            fft.ComputeMagnitudeSpectrum(samples, magnitudes, token);
+            AssertSequenceEqual(expected, magnitudes, $"ComputeMagnitudeSpectrum(samples, magnitudes, ct) [{window}]");
+
+            // Raw Transform: same input, compare both real and imaginary parts bit-for-bit.
+            var realA = new float[1024];
+            var imagA = new float[1024];
+            var realB = new float[1024];
+            var imagB = new float[1024];
+            for (int i = 0; i < 1024; i++)
+            {
+                realA[i] = realB[i] = samples[i];
+            }
+
+            fft.Transform(realA, imagA);
+            fft.Transform(realB, imagB, token);
+            AssertSequenceEqual(realA, realB, $"Transform real [{window}]");
+            AssertSequenceEqual(imagA, imagB, $"Transform imaginary [{window}]");
+        }
+
+        Console.WriteLine(" ✓ Normal token output matches non-token output");
+    }
+
+    private static void AssertSequenceEqual(float[] expected, float[] actual, string name)
+    {
+        if (expected.Length != actual.Length)
+        {
+            throw new Exception($"{name}: length mismatch {expected.Length} vs {actual.Length}");
+        }
+
+        for (int i = 0; i < expected.Length; i++)
+        {
+            if (BitConverter.SingleToInt32Bits(expected[i]) != BitConverter.SingleToInt32Bits(actual[i]))
+            {
+                throw new Exception($"{name}: mismatch at index {i}: {expected[i]} vs {actual[i]}");
+            }
+        }
     }
 }
