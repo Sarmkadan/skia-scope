@@ -28,8 +28,193 @@ public static class ColorMapTests
         TestEmptyStopArrayIsRejected();
         TestNaNLookupReturnsSentinel();
         TestToLutSingleEntrySamplesPositionZero();
+        TestExceptionHierarchy();
+        TestParseValidDefinitions();
+        TestParseNullAndEmptyAreRejected();
+        TestParseRejectsMalformedHexColor();
+        TestParseRejectsUnknownNamedColor();
+        TestParseRejectsBadPosition();
+        TestParseRejectsInconsistentStopCount();
+        TestParseWrapsValidationFailures();
+        TestMapClampsOutOfRangeValues();
+        TestMapDbClampsOutOfRangeValues();
 
         Console.WriteLine("All ColorMapTests passed successfully.");
+    }
+
+    private static void TestExceptionHierarchy()
+    {
+        Console.WriteLine(" Testing exception hierarchy...");
+
+        // Cast to object so the compiler does not flag the type tests as always-true.
+        var invalid = ExpectInvalid(Stops(0.1f, 1f), "hierarchy sample");
+        AssertTrue((object)invalid is ColorMapException, "InvalidColorMapException is a ColorMapException");
+        AssertTrue((object)invalid is ArgumentException, "InvalidColorMapException stays an ArgumentException");
+
+        var parse = ExpectColorMapException(() => ColorMap.Parse("Nope,Red"), "hierarchy parse");
+        AssertTrue((object)parse is ArgumentException, "ColorMapException is an ArgumentException");
+
+        Console.WriteLine(" ✓ ColorMapException is the base of InvalidColorMapException and remains an ArgumentException");
+    }
+
+    private static void TestParseValidDefinitions()
+    {
+        Console.WriteLine(" Testing valid definitions parse...");
+
+        var evenly = ColorMap.Parse("#000, Red, #ffffff");
+        AssertEqual(3, evenly.StopCount, "evenly spaced StopCount");
+        AssertEqual(0.5f, evenly.Stops[1].Position, "evenly spaced middle position");
+        AssertEqual(SKColors.Red, evenly.Stops[1].Color, "named color is case-insensitive when lower-case");
+
+        var explicitStops = ColorMap.Parse("#000000@0, #ff0000@0.25, white@1");
+        AssertEqual(3, explicitStops.StopCount, "explicit StopCount");
+        AssertEqual(SKColors.Red, explicitStops.Map(0.25f), "explicit position maps to its color");
+        AssertEqual(SKColors.White, explicitStops.Map(1f), "explicit last stop maps to its color");
+
+        var alpha = ColorMap.Parse("#80ff0000, #ff0000ff");
+        AssertEqual(new SKColor(255, 0, 0, 128), alpha.Stops[0].Color, "#AARRGGBB-style 8-digit hex keeps alpha");
+
+        Console.WriteLine(" ✓ Hex, named and explicitly positioned definitions parse");
+    }
+
+    private static void TestParseNullAndEmptyAreRejected()
+    {
+        Console.WriteLine(" Testing null and empty definitions...");
+
+        AssertThrows<ArgumentNullException>(() => _ = ColorMap.Parse(null!), "Parse(null)");
+
+        foreach (var text in new[] { "", "   ", "Red", "#000000@0" })
+        {
+            var ex = ExpectColorMapException(() => _ = ColorMap.Parse(text), $"Parse(\"{text}\")");
+            AssertContains(ex.Message, "color map");
+        }
+
+        var emptyStop = ExpectColorMapException(() => _ = ColorMap.Parse("Red,,Blue"), "empty middle stop");
+        AssertContains(emptyStop.Message, "stop 1");
+        AssertContains(emptyStop.Message, "Red,,Blue");
+
+        Console.WriteLine(" ✓ Null, empty and single-stop definitions are rejected with context");
+    }
+
+    private static void TestParseRejectsMalformedHexColor()
+    {
+        Console.WriteLine(" Testing malformed hex colors...");
+
+        foreach (var bad in new[] { "#GG0000", "#12345", "#", "#ff00001" })
+        {
+            var ex = ExpectColorMapException(() => _ = ColorMap.Parse($"Black, {bad}, White"), $"hex {bad}");
+            AssertContains(ex.Message, "stop 1");
+            AssertContains(ex.Message, bad);
+            AssertTrue(ex.ParamName == "definition", "hex failure reports the definition parameter");
+        }
+
+        Console.WriteLine(" ✓ Malformed hex colors are rejected with the stop index and token");
+    }
+
+    private static void TestParseRejectsUnknownNamedColor()
+    {
+        Console.WriteLine(" Testing unknown named colors...");
+
+        var ex = ExpectColorMapException(() => _ = ColorMap.Parse("Black, Chartreusey, White"), "unknown name");
+        AssertContains(ex.Message, "Chartreusey");
+        AssertContains(ex.Message, "stop 1");
+
+        Console.WriteLine(" ✓ Unknown named colors are rejected with the stop index and token");
+    }
+
+    private static void TestParseRejectsBadPosition()
+    {
+        Console.WriteLine(" Testing unreadable positions...");
+
+        var notANumber = ExpectColorMapException(() => _ = ColorMap.Parse("Black@0, White@abc"), "non-numeric position");
+        AssertContains(notANumber.Message, "abc");
+        AssertContains(notANumber.Message, "stop 1");
+
+        var missing = ExpectColorMapException(() => _ = ColorMap.Parse("Black@0, White@"), "empty position");
+        AssertContains(missing.Message, "stop 1");
+
+        Console.WriteLine(" ✓ Unreadable positions are rejected with the stop index and token");
+    }
+
+    private static void TestParseRejectsInconsistentStopCount()
+    {
+        Console.WriteLine(" Testing inconsistent explicit and implicit positions...");
+
+        var mixed = ExpectColorMapException(() => _ = ColorMap.Parse("Black@0, Red, White@1"), "mixed positions");
+        AssertContains(mixed.Message, "inconsistent stop count");
+        AssertContains(mixed.Message, "2 of 3");
+        AssertContains(mixed.Message, "Black@0, Red, White@1");
+
+        Console.WriteLine(" ✓ Mixing explicit and implicit positions is rejected");
+    }
+
+    private static void TestParseWrapsValidationFailures()
+    {
+        Console.WriteLine(" Testing validation failures are wrapped with the definition...");
+
+        // Parses fine, but the last stop is not at 1.
+        var ex = ExpectColorMapException(() => _ = ColorMap.Parse("Black@0, White@0.5"), "last stop not at 1");
+        AssertContains(ex.Message, "Black@0, White@0.5");
+        AssertContains(ex.Message, "last stop must be at position 1");
+        AssertTrue(ex.InnerException is InvalidColorMapException, "wrapped exception keeps the InvalidColorMapException cause");
+
+        // A single color parses to one stop, which the validator rejects.
+        var single = ExpectColorMapException(() => _ = ColorMap.Parse("Black"), "single color");
+        AssertTrue(single.InnerException is InvalidColorMapException, "single-stop failure keeps its cause");
+        AssertContains(single.Message, "at least 2 color stops");
+
+        Console.WriteLine(" ✓ Validation failures surface as ColorMapException with the original cause");
+    }
+
+    private static void TestMapClampsOutOfRangeValues()
+    {
+        Console.WriteLine(" Testing Map clamps out-of-range values...");
+
+        var map = ColorMap.Grayscale();
+        var first = map.Stops[0].Color;
+        var last = map.Stops[^1].Color;
+
+        AssertEqual(first, map.Map(-0.0001f), "just below 0 clamps to first");
+        AssertEqual(first, map.Map(-1e9f), "large negative clamps to first");
+        AssertEqual(first, map.Map(float.MinValue), "float.MinValue clamps to first");
+        AssertEqual(last, map.Map(1.0001f), "just above 1 clamps to last");
+        AssertEqual(last, map.Map(1e9f), "large positive clamps to last");
+        AssertEqual(last, map.Map(float.MaxValue), "float.MaxValue clamps to last");
+        AssertEqual(first, map.Map(-float.Epsilon), "negative denormal clamps to first");
+
+        // Explicitly positioned maps clamp the same way.
+        var explicitMap = ColorMap.Parse("#000000@0, #ffffff@1");
+        AssertEqual(SKColors.Black, explicitMap.Map(-5f), "explicit map clamps below range");
+        AssertEqual(SKColors.White, explicitMap.Map(5f), "explicit map clamps above range");
+
+        Console.WriteLine(" ✓ Out-of-range values clamp to the end colors without throwing");
+    }
+
+    private static void TestMapDbClampsOutOfRangeValues()
+    {
+        Console.WriteLine(" Testing MapDb clamps out-of-range decibels...");
+
+        var map = ColorMap.Grayscale();
+        AssertEqual(map.Stops[0].Color, ColorMapExtras.MapDb(map, -200f), "below minDb clamps to first");
+        AssertEqual(ColorMap.NegativeInfinitySentinelColor, ColorMapExtras.MapDb(map, float.NegativeInfinity), "negative infinity keeps sentinel rule");
+        AssertEqual(map.Stops[^1].Color, ColorMapExtras.MapDb(map, 12f), "above maxDb clamps to last");
+        AssertEqual(map.Stops[^1].Color, ColorMapExtras.MapDb(map, float.MaxValue), "float.MaxValue clamps to last");
+
+        Console.WriteLine(" ✓ MapDb clamps decibel values outside [minDb, maxDb]");
+    }
+
+    private static ColorMapException ExpectColorMapException(Action action, string label)
+    {
+        try
+        {
+            action();
+        }
+        catch (ColorMapException ex)
+        {
+            return ex;
+        }
+
+        throw new Exception($"Assertion failed: {label} should throw ColorMapException");
     }
 
     private static void TestNullStopArrayIsRejected()

@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Globalization;
 using System.Linq;
+using System.Reflection;
 using SkiaSharp;
 
 namespace SkiaScope;
@@ -60,6 +62,120 @@ public sealed class ColorMap
     /// Gets the color stops defining this color map, ordered by position.
     /// </summary>
     public IReadOnlyList<ColorStop> Stops => _stops;
+
+    /// <summary>
+    /// Parses a color map from a text definition: a comma-separated list of stops, each written as <c>color</c> or <c>color@position</c>.
+    /// </summary>
+    /// <remarks>
+    /// <para>A color is either a hex color (<c>#RGB</c>, <c>#ARGB</c>, <c>#RRGGBB</c> or <c>#AARRGGBB</c>) or a SkiaSharp
+    /// named color such as <c>Red</c> (case-insensitive).</para>
+    /// <para>Either every stop gives a position or none does. Stops without positions are spaced evenly over [0, 1].
+    /// Example: <c>"#000000, #ff0000@0.5, White"</c> is rejected; <c>"#000000@0, #ff0000@0.5, White@1"</c> is accepted.</para>
+    /// </remarks>
+    /// <param name="definition">The text definition to parse.</param>
+    /// <returns>The parsed color map.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="definition"/> is null.</exception>
+    /// <exception cref="ColorMapException">
+    /// Thrown when the definition is empty, a stop has an unreadable color or position, the stops mix explicit and implicit
+    /// positions, or the resulting stops fail validation. The message names the stop index and the full definition.
+    /// </exception>
+    public static ColorMap Parse(string definition)
+    {
+        ArgumentNullException.ThrowIfNull(definition);
+
+        if (string.IsNullOrWhiteSpace(definition))
+        {
+            throw new ColorMapException($"color map definition is empty (\"{definition}\")", nameof(definition));
+        }
+
+        var tokens = definition.Split(',');
+        var parsed = new (SKColor Color, float? Position)[tokens.Length];
+        for (var i = 0; i < tokens.Length; i++)
+        {
+            parsed[i] = ParseStop(tokens[i], i, definition);
+        }
+
+        var withPosition = parsed.Count(p => p.Position.HasValue);
+        if (withPosition != 0 && withPosition != parsed.Length)
+        {
+            throw new ColorMapException(
+                $"inconsistent stop count in \"{definition}\": {withPosition} of {parsed.Length} stops give a position; " +
+                "either every stop must use 'color@position' or none may", nameof(definition));
+        }
+
+        try
+        {
+            return withPosition == 0
+                ? new ColorMap(parsed.Select(p => p.Color).ToArray())
+                : new ColorMap(parsed.Select(p => new ColorStop(p.Color, p.Position!.Value)).ToArray());
+        }
+        catch (InvalidColorMapException ex)
+        {
+            throw new ColorMapException($"invalid color map definition \"{definition}\": {ex.Message}", nameof(definition), ex);
+        }
+    }
+
+    /// <summary>
+    /// Parses one comma-separated token of a definition, wrapping any format failure with the stop index and token text.
+    /// </summary>
+    private static (SKColor Color, float? Position) ParseStop(string token, int index, string definition)
+    {
+        var text = token.Trim();
+        try
+        {
+            if (text.Length == 0)
+            {
+                throw new FormatException("the stop is empty");
+            }
+
+            var at = text.IndexOf('@');
+            var colorText = (at < 0 ? text : text[..at]).Trim();
+            var color = ParseColor(colorText);
+            float? position = at < 0 ? null : ParsePosition(text[(at + 1)..].Trim());
+            return (color, position);
+        }
+        catch (FormatException ex)
+        {
+            throw new ColorMapException(
+                $"could not parse stop {index} (\"{text}\") in \"{definition}\": {ex.Message}", nameof(definition), ex);
+        }
+    }
+
+    private static SKColor ParseColor(string text)
+    {
+        if (text.Length == 0)
+        {
+            throw new FormatException("the color is missing");
+        }
+
+        if (text[0] == '#')
+        {
+            if (SKColor.TryParse(text, out var hex))
+            {
+                return hex;
+            }
+
+            throw new FormatException($"'{text}' is not a valid hex color (expected #RGB, #ARGB, #RRGGBB or #AARRGGBB)");
+        }
+
+        var field = typeof(SKColors).GetField(text, BindingFlags.Public | BindingFlags.Static | BindingFlags.IgnoreCase);
+        if (field is not null && field.FieldType == typeof(SKColor))
+        {
+            return (SKColor)field.GetValue(null)!;
+        }
+
+        throw new FormatException($"'{text}' is neither a hex color nor a known SkiaSharp named color");
+    }
+
+    private static float ParsePosition(string text)
+    {
+        if (!float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var position))
+        {
+            throw new FormatException($"position '{text}' is not a number");
+        }
+
+        return position;
+    }
 
     /// <summary>
     /// Validates a sequence of color stops against the rules required by <see cref="ColorMap"/>.

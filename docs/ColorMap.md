@@ -49,6 +49,21 @@ Checks stops against the rules required by `ColorMap`. The constructor applies t
 - Parameters: `stops` - the stops to check.
 - Throws: `ArgumentNullException` if `stops` is null. `InvalidColorMapException` on the first violated rule. Its `Index` property is the offending stop's index, or -1 when there are too few stops.
 
+### Parse
+`public static ColorMap Parse(string definition)`
+Builds a color map from a text definition: a comma-separated list of stops, each `color` or `color@position`.
+- A color is a hex color (`#RGB`, `#ARGB`, `#RRGGBB` or `#AARRGGBB`) or a SkiaSharp named color such as `Red` (case-insensitive).
+- Either every stop gives a position or none does. Stops without positions are spaced evenly over [0, 1].
+- Example: `"#000000@0, #ff0000@0.5, White@1"` is accepted; `"#000000@0, Red, White@1"` is rejected.
+- Returns: A `ColorMap`.
+- Throws: `ArgumentNullException` if `definition` is null. `ColorMapException` if the definition is empty, a stop's color or position cannot be read, the stops mix explicit and implicit positions, or the stops fail validation. The message names the stop index and the full definition; validation failures keep the `InvalidColorMapException` as `InnerException`.
+
+### ColorMapException
+`public class ColorMapException : ArgumentException`
+Base class of all color map definition failures. `InvalidColorMapException` derives from it, so `catch (ColorMapException)` covers both parse and validation errors. Both remain `ArgumentException`s.
+
+### Viridis
+
 ### Viridis
 `public static ColorMap Viridis`
 Gets a predefined `ColorMap` instance using the Viridis color scheme.

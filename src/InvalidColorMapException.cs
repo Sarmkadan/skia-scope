@@ -5,7 +5,7 @@ namespace SkiaScope;
 /// <summary>
 /// Thrown when a color stop sequence does not form a valid <see cref="ColorMap"/>.
 /// </summary>
-public sealed class InvalidColorMapException : ArgumentException
+public sealed class InvalidColorMapException : ColorMapException
 {
     /// <summary>
     /// Initializes a new instance of the <see cref="InvalidColorMapException"/> class.
