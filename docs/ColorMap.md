@@ -8,18 +8,19 @@ The `ColorMap` class provides a defined set of mappings from numerical values to
 Initializes a new instance of the `ColorMap` class.
 
 ### Map
-`public SKColor Map`
-Represents the color mapping associated with this instance.
+`public SKColor Map(float value)`
+Maps a value to a color by interpolating between the color stops.
+- Values outside [0, 1] are clamped to [0, 1].
+- NaN maps to `ColorMap.NaNSentinelColor` (magenta). It is not clamped and does not throw, so bad samples remain visible in rendered output.
+- +Infinity maps to `PositiveInfinitySentinelColor` (red); -Infinity maps to `NegativeInfinitySentinelColor` (blue).
 - Returns: An `SKColor`.
-- Parameters: None.
 - Throws: None.
 
 ### ToLut
-`public SKColor[] ToLut`
-Gets the lookup table (LUT) containing the collection of colors defining this color map.
+`public SKColor[] ToLut(int size)`
+Samples the color map into a lookup table of `size` entries evenly spaced over [0, 1], each sampled through `Map`. A size of 1 yields the color at position 0.
 - Returns: An array of `SKColor` objects.
-- Parameters: None.
-- Throws: None.
+- Throws: `ArgumentOutOfRangeException` if `size` is not positive.
 
 ### StopCount
 `public int StopCount`

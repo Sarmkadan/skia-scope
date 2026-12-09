@@ -142,7 +142,11 @@ public sealed class ColorMap
     /// </list>
     /// </remarks>
     /// <param name="value">The value to map. Can be any float value including NaN, ±Infinity, or values outside [0, 1].</param>
-    /// <returns>The color that corresponds to the value. Returns a sentinel color for special values.</returns>
+    /// <returns>The color that corresponds to the value. Returns a sentinel color for special values. Never throws.</returns>
+    /// <remarks>
+    /// NaN is deliberately not clamped or thrown on: it is reported as <see cref="NaNSentinelColor"/> so that bad
+    /// samples stay visible in a rendered scope instead of crashing the render loop.
+    /// </remarks>
     public SKColor Map(float value)
     {
         // Handle NaN first
@@ -182,8 +186,9 @@ public sealed class ColorMap
     /// <summary>
     /// Creates a lookup table (LUT) from this color map.
     /// </summary>
-    /// <param name="size">The size of the LUT.</param>
-    /// <returns>The LUT.</returns>
+    /// <param name="size">The size of the LUT. Must be positive. A size of 1 yields the color at position 0.</param>
+    /// <returns>The LUT, with entries evenly spaced over [0, 1]. Every entry is sampled through <see cref="Map"/>.</returns>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="size"/> is not positive.</exception>
     public SKColor[] ToLut(int size)
     {
         if (size <= 0)
@@ -192,7 +197,8 @@ public sealed class ColorMap
         var lut = new SKColor[size];
         for (var i = 0; i < size; i++)
         {
-            var value = (float)i / (size - 1);
+            // A single-entry LUT would divide 0 by 0 (NaN), so it samples position 0 instead.
+            var value = size == 1 ? 0f : (float)i / (size - 1);
             lut[i] = Map(value);
         }
 

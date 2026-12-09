@@ -24,8 +24,78 @@ public static class ColorMapTests
         TestSKColorConstructorSpacesStopsEvenly();
         TestExceptionReportsStopIndex();
         TestBuiltInPresetsAreValid();
+        TestNullStopArrayIsRejected();
+        TestEmptyStopArrayIsRejected();
+        TestNaNLookupReturnsSentinel();
+        TestToLutSingleEntrySamplesPositionZero();
 
         Console.WriteLine("All ColorMapTests passed successfully.");
+    }
+
+    private static void TestNullStopArrayIsRejected()
+    {
+        Console.WriteLine(" Testing null stop array rule...");
+
+        AssertThrows<ArgumentNullException>(() => ColorMap.Validate(null!), "Validate(null)");
+        AssertThrows<ArgumentNullException>(() => _ = new ColorMap((ColorStop[])null!), "ColorStop[] constructor with null");
+        AssertThrows<ArgumentNullException>(() => _ = new ColorMap((SKColor[])null!), "SKColor[] constructor with null");
+
+        Console.WriteLine(" ✓ Null stop arrays are rejected with ArgumentNullException");
+    }
+
+    private static void TestEmptyStopArrayIsRejected()
+    {
+        Console.WriteLine(" Testing empty stop array rule...");
+
+        var fromStops = ExpectInvalid(Array.Empty<ColorStop>(), "empty ColorStop[]");
+        AssertEqual(-1, fromStops.Index, "empty ColorStop[] index");
+
+        var fromColors = ExpectInvalidColors(Array.Empty<SKColor>(), "empty SKColor[]");
+        AssertEqual(-1, fromColors.Index, "empty SKColor[] index");
+
+        Console.WriteLine(" ✓ Empty stop arrays are rejected with InvalidColorMapException");
+    }
+
+    private static void TestNaNLookupReturnsSentinel()
+    {
+        Console.WriteLine(" Testing NaN lookup handling...");
+
+        var map = ColorMap.Grayscale();
+        AssertEqual(ColorMap.NaNSentinelColor, map.Map(float.NaN), "Map(NaN) returns NaN sentinel");
+
+        var extras = ColorMapExtras.MapDb(map, float.NaN);
+        AssertEqual(ColorMap.NaNSentinelColor, extras, "MapDb(NaN) returns NaN sentinel");
+
+        var lut = map.ToLut(256);
+        AssertTrue(Array.IndexOf(lut, ColorMap.NaNSentinelColor) < 0, "ToLut never yields the NaN sentinel");
+
+        Console.WriteLine(" ✓ NaN input yields the NaN sentinel without throwing");
+    }
+
+    private static void TestToLutSingleEntrySamplesPositionZero()
+    {
+        Console.WriteLine(" Testing single-entry LUT...");
+
+        var map = new ColorMap(new[] { SKColors.Red, SKColors.Blue });
+        var lut = map.ToLut(1);
+        AssertEqual(1, lut.Length, "single-entry LUT length");
+        AssertEqual(SKColors.Red, lut[0], "single-entry LUT samples position 0");
+
+        Console.WriteLine(" ✓ ToLut(1) returns the color at position 0");
+    }
+
+    private static void AssertThrows<TException>(Action action, string label) where TException : Exception
+    {
+        try
+        {
+            action();
+        }
+        catch (TException)
+        {
+            return;
+        }
+
+        throw new Exception($"Assertion failed: {label} should throw {typeof(TException).Name}");
     }
 
     private static void TestAtLeastTwoStopsRule()
