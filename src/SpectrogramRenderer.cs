@@ -328,21 +328,55 @@ public sealed class SpectrogramRenderer : IScopeRenderer
     /// The bitmap stores the entire spectrogram history in a single contiguous memory block,
     /// enabling efficient incremental updates via bitmap shifting.
     /// </remarks>
+    /// <exception cref="ScopeRenderException">The bitmap or canvas could not be created. No Skia objects are left allocated.</exception>
     private void InitializeBitmap()
     {
-        // Dispose old bitmap if it exists
-        _spectrogramBitmap?.Dispose();
-        _spectrogramCanvas?.Dispose();
-
         // Calculate bitmap dimensions based on history length and FFT size
         int bitmapWidth = HistoryLength;
         int bitmapHeight = _magnitudeBins;
 
-        // Create bitmap with appropriate color type (8 bits per component)
-        _spectrogramBitmap = new SKBitmap(bitmapWidth, bitmapHeight, SKColorType.Rgba8888, SKAlphaType.Premul);
-        _spectrogramCanvas = new SKCanvas(_spectrogramBitmap);
-        _spectrogramCanvas.Clear(SKColors.Transparent);
+        // Build the replacement surface first; the old one stays valid until the new one is ready.
+        SKBitmap? bitmap = null;
+        SKCanvas? canvas = null;
+        try
+        {
+            // Create bitmap with appropriate color type (8 bits per component)
+            bitmap = new SKBitmap(bitmapWidth, bitmapHeight, SKColorType.Rgba8888, SKAlphaType.Premul);
+            if (!bitmap.ReadyToDraw)
+            {
+                throw new InvalidOperationException("Skia returned an unusable bitmap (allocation failed).");
+            }
+
+            canvas = new SKCanvas(bitmap);
+            canvas.Clear(SKColors.Transparent);
+        }
+        catch (Exception ex)
+        {
+            canvas?.Dispose();
+            bitmap?.Dispose();
+
+            // The old bitmap no longer matches the current dimensions; release it and let the next
+            // UpdateBitmapColumn/Render rebuild it instead of drawing stale data.
+            _spectrogramCanvas?.Dispose();
+            _spectrogramBitmap?.Dispose();
+            _spectrogramCanvas = null;
+            _spectrogramBitmap = null;
+
+            throw new ScopeRenderException(
+                "initialize_bitmap",
+                string.Format(CultureInfo.InvariantCulture, "could not create {0}x{1} Rgba8888 spectrogram bitmap", bitmapWidth, bitmapHeight),
+                ex,
+                fftSize: _fftSize);
+        }
+
+        SKBitmap? previousBitmap = _spectrogramBitmap;
+        SKCanvas? previousCanvas = _spectrogramCanvas;
+        _spectrogramBitmap = bitmap;
+        _spectrogramCanvas = canvas;
         _currentColumnIndex = 0;
+
+        previousCanvas?.Dispose();
+        previousBitmap?.Dispose();
     }
 
     /// <summary>
@@ -471,16 +505,16 @@ public sealed class SpectrogramRenderer : IScopeRenderer
             return;
         }
 
-        // Reuse the FFT engine (twiddles and window coefficients) across frames
-        _fft ??= new Fft(FftSize, FftWindow);
-
         // Rent the magnitude scratch buffer instead of allocating one per frame
         int bins = _magnitudeBins;
         float[] rented = ArrayPool<float>.Shared.Rent(bins);
         try
         {
+            // Reuse the FFT engine (twiddles and window coefficients) across frames
+            _fft ??= CreateFft();
+
             Span<float> magnitudes = rented.AsSpan(0, bins);
-            _fft.ComputeMagnitudeSpectrum(samples, magnitudes);
+            ComputeColumn(_fft, samples, magnitudes);
 
             // Convert to dB and normalize to [0, 1] for color mapping in one pass
             Span<float> normalizedMagnitudes = stackalloc float[bins];
@@ -503,9 +537,65 @@ public sealed class SpectrogramRenderer : IScopeRenderer
             // Update the persistent spectrogram bitmap using bitmap shifting
             UpdateBitmapColumn(normalizedMagnitudes);
         }
+        catch (Exception ex) when (ex is not ScopeRenderException)
+        {
+            throw new ScopeRenderException(
+                "push_samples",
+                "failed to update spectrogram history",
+                ex,
+                frameSize: samples.Length,
+                fftSize: _fftSize);
+        }
         finally
         {
             ArrayPool<float>.Shared.Return(rented);
+        }
+    }
+
+    /// <summary>
+    /// Creates the FFT engine for the current <see cref="FftSize"/> and <see cref="FftWindow"/>.
+    /// </summary>
+    /// <exception cref="ScopeRenderException">The FFT engine could not be created.</exception>
+    private Fft CreateFft()
+    {
+        try
+        {
+            return new Fft(FftSize, FftWindow);
+        }
+        catch (Exception ex) when (ex is not ScopeRenderException)
+        {
+            throw new ScopeRenderException("fft_init", "could not create FFT engine", ex, fftSize: _fftSize);
+        }
+    }
+
+    /// <summary>
+    /// Runs the FFT for one frame and writes the magnitude spectrum into <paramref name="magnitudes"/>.
+    /// </summary>
+    /// <param name="fft">The FFT engine. Its <see cref="Fft.Size"/> determines the required output length.</param>
+    /// <param name="samples">The input frame. Must not be empty.</param>
+    /// <param name="magnitudes">The destination; must hold at least <c>fft.Size / 2 + 1</c> values.</param>
+    /// <exception cref="ScopeRenderException">
+    /// The FFT rejected its input or output buffers (for example, an empty frame or an undersized destination).
+    /// The original <see cref="ArgumentException"/> or <see cref="ArgumentOutOfRangeException"/> is the inner exception.
+    /// </exception>
+    internal static void ComputeColumn(Fft fft, ReadOnlySpan<float> samples, Span<float> magnitudes)
+    {
+        ArgumentNullException.ThrowIfNull(fft);
+
+        try
+        {
+            fft.ComputeMagnitudeSpectrum(samples, magnitudes);
+        }
+        catch (Exception ex) when (ex is not ScopeRenderException)
+        {
+            throw new ScopeRenderException(
+                "fft",
+                string.Format(CultureInfo.InvariantCulture,
+                    "magnitude spectrum failed: output buffer length {0}, required at least {1}",
+                    magnitudes.Length, fft.Size / 2 + 1),
+                ex,
+                frameSize: samples.Length,
+                fftSize: fft.Size);
         }
     }
 
@@ -515,6 +605,7 @@ public sealed class SpectrogramRenderer : IScopeRenderer
     /// <param name="canvas">The canvas to render to. Must not be null.</param>
     /// <param name="bounds">The bounds within which to render. If width or height is less than 1, rendering is skipped.</param>
     /// <exception cref="ArgumentNullException">Thrown if canvas is null.</exception>
+    /// <exception cref="ScopeRenderException">Thrown if drawing to the canvas or the persistent bitmap fails.</exception>
     /// <remarks>
     /// This method uses the optimized rendering path when the persistent bitmap is available:
     /// - Draws the pre-rendered bitmap with O(1) complexity
@@ -543,6 +634,25 @@ public sealed class SpectrogramRenderer : IScopeRenderer
             return; // Nothing to render
         }
 
+        try
+        {
+            RenderCore(canvas, bounds);
+        }
+        catch (Exception ex) when (ex is not ScopeRenderException)
+        {
+            throw new ScopeRenderException(
+                "render",
+                string.Format(CultureInfo.InvariantCulture, "canvas drawing failed for {0}x{1} bounds", bounds.Width, bounds.Height),
+                ex,
+                fftSize: _fftSize);
+        }
+    }
+
+    /// <summary>
+    /// Performs the drawing for <see cref="Render"/>; any Skia failure is wrapped by the caller.
+    /// </summary>
+    private void RenderCore(SKCanvas canvas, SKRect bounds)
+    {
         // If we don't have enough data or the bitmap needs full redraw, draw everything
         if (_spectrogramBitmap == null || _spectrogramCanvas == null || _magnitudeBuffer.Count / _magnitudeBins < 1 || _bitmapNeedsFullRedraw)
         {
