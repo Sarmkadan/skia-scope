@@ -26,6 +26,7 @@ SkiaScope.CorrelationMeterTests.Run();
 SkiaScope.VuMeterTests.Run();
 SkiaScope.OscilloscopeRendererTests.Run();
 SkiaScope.CompositeScopeOptionsTests.Run();
+SkiaScope.SpectrumRendererBuilderTests.Run();
 ```
 
 Benchmark: `SpectrogramRendererBenchmark.RunBenchmark(int[] historyLengths, int iterations)`.
