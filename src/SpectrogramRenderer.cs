@@ -14,7 +14,7 @@ namespace SkiaScope;
 /// </summary>
 public sealed class SpectrogramRenderer : IScopeRenderer
 {
-    private readonly ScopeTheme _theme;
+    private ScopeTheme _theme;
     private readonly ColorMap _colorMap;
     private RingBuffer _magnitudeBuffer;
     private RingBuffer _timeBuffer;
@@ -26,6 +26,12 @@ public sealed class SpectrogramRenderer : IScopeRenderer
     private float _timeScale = 1.0f;
     private float _alphaFalloff = 0.98f;
     private int _magnitudeBins;
+
+    /// <summary>
+    /// Reciprocal of <c>_maxDb - _minDb</c>, recomputed whenever either bound changes so the per-bin
+    /// normalization multiplies instead of dividing.
+    /// </summary>
+    private float _invDbRange;
 
     /// <summary>
     /// Cached FFT engine for the current FftSize/FftWindow. Reset to null whenever either changes.
@@ -150,21 +156,35 @@ public sealed class SpectrogramRenderer : IScopeRenderer
     }
 
     /// <summary>
-    /// Gets or sets the minimum dB value for the color mapping.
+    /// Gets or sets the minimum dB value for the color mapping. Default -90.
+    /// Must be finite and less than <see cref="MaxDb"/>; the setter checks this against the current <see cref="MaxDb"/>.
     /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown if value is not finite or is not less than <see cref="MaxDb"/>.</exception>
     public float MinDb
     {
         get => _minDb;
-        set => _minDb = value;
+        set
+        {
+            ValidateDbRange(value, _maxDb, nameof(value));
+            _minDb = value;
+            _invDbRange = 1f / (_maxDb - _minDb);
+        }
     }
 
     /// <summary>
-    /// Gets or sets the maximum dB value for the color mapping.
+    /// Gets or sets the maximum dB value for the color mapping. Default 0.
+    /// Must be finite and greater than <see cref="MinDb"/>; the setter checks this against the current <see cref="MinDb"/>.
     /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown if value is not finite or is not greater than <see cref="MinDb"/>.</exception>
     public float MaxDb
     {
         get => _maxDb;
-        set => _maxDb = value;
+        set
+        {
+            ValidateDbRange(_minDb, value, nameof(value));
+            _maxDb = value;
+            _invDbRange = 1f / (_maxDb - _minDb);
+        }
     }
 
     /// <summary>
@@ -195,8 +215,9 @@ public sealed class SpectrogramRenderer : IScopeRenderer
         get => _theme;
         set
         {
-            value?.EnsureValid();
-            _ = value; // Theme is set in constructor and immutable
+            ArgumentNullException.ThrowIfNull(value);
+            value.EnsureValid();
+            _theme = value;
             // Invalidate bitmap when theme changes
             InvalidateBitmap();
         }
@@ -238,6 +259,7 @@ public sealed class SpectrogramRenderer : IScopeRenderer
         _colorMap = colorMap ?? throw new ArgumentNullException(nameof(colorMap));
         _fftSize = 1024;
         _magnitudeBins = _fftSize / 2 + 1;
+        _invDbRange = 1f / (_maxDb - _minDb);
         _magnitudeBuffer = new RingBuffer(HistoryLength * _magnitudeBins);
         _timeBuffer = new RingBuffer(HistoryLength);
 
@@ -547,7 +569,7 @@ public sealed class SpectrogramRenderer : IScopeRenderer
                 float db = 20f * MathF.Log10(magnitude);
 
                 // Normalize from [MinDb, MaxDb] to [0, 1]
-                normalizedMagnitudes[i] = Math.Clamp((db - MinDb) / (MaxDb - MinDb), 0f, 1f);
+                normalizedMagnitudes[i] = Math.Clamp((db - _minDb) * _invDbRange, 0f, 1f);
             }
 
             // Write magnitude column to buffer
@@ -844,6 +866,24 @@ public sealed class SpectrogramRenderer : IScopeRenderer
 
         int start = (columnCount - 1 - age) * _magnitudeBins;
         history.Slice(start, _magnitudeBins).CopyTo(destination);
+    }
+
+    /// <summary>
+    /// Checks a dB range before either bound is stored. Shared by the <see cref="MinDb"/> and <see cref="MaxDb"/>
+    /// setters and by <see cref="SpectrogramRendererExtensions.SetDbRange"/>.
+    /// </summary>
+    /// <param name="minDb">The lower bound to check.</param>
+    /// <param name="maxDb">The upper bound to check.</param>
+    /// <param name="paramName">The parameter name reported in the exception.</param>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown if either bound is not finite or minDb is not less than maxDb.</exception>
+    internal static void ValidateDbRange(float minDb, float maxDb, string paramName)
+    {
+        // Negated comparison so NaN is rejected as well
+        if (!(float.IsFinite(minDb) && float.IsFinite(maxDb) && minDb < maxDb))
+        {
+            throw new ArgumentOutOfRangeException(paramName,
+                FormattableString.Invariant($"MinDb must be finite and less than MaxDb (was {minDb} .. {maxDb})."));
+        }
     }
 
     /// <summary>

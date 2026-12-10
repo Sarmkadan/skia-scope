@@ -42,12 +42,25 @@ public static class SpectrogramRendererExtensions
     /// <param name="minDb">The minimum dB value to display.</param>
     /// <param name="maxDb">The maximum dB value to display.</param>
     /// <exception cref="ArgumentNullException"><paramref name="renderer"/> is <see langword="null"/></exception>
-    /// <exception cref="ArgumentException">Thrown if minDb is not less than maxDb.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown if either bound is not finite or minDb is not less than maxDb. The renderer is left unchanged.</exception>
     public static void SetDbRange(this SpectrogramRenderer renderer, float minDb, float maxDb)
     {
         ArgumentNullException.ThrowIfNull(renderer);
-        renderer.MinDb = minDb;
-        renderer.MaxDb = maxDb;
+        SpectrogramRenderer.ValidateDbRange(minDb, maxDb, nameof(minDb));
+
+        // The setters check each bound against the current other bound, so the order matters when the
+        // new range moves past the old one (e.g. MinDb above the current MaxDb). Move whichever bound keeps
+        // every intermediate state valid; with both inputs already validated, one of the two orders always works.
+        if (minDb < renderer.MaxDb)
+        {
+            renderer.MinDb = minDb;
+            renderer.MaxDb = maxDb;
+        }
+        else
+        {
+            renderer.MaxDb = maxDb;
+            renderer.MinDb = minDb;
+        }
     }
 
     /// <summary>

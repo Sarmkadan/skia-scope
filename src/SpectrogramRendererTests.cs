@@ -16,6 +16,9 @@ public static class SpectrogramRendererTests
         TestPushSamplesAndRenderValidFrame();
         TestHistoryLengthChangeKeepsNewestColumnsInOrder();
         TestFftSizeChangeDropsHistoryWithoutThrowing();
+        TestDbRangeRejectsEqualInvertedAndNonFiniteBounds();
+        TestSetDbRangeAcceptsRangeThatMovesPastCurrentBounds();
+        TestThemeSetterChangesGridColour();
         Console.WriteLine("SpectrogramRendererTests completed successfully.");
     }
 
@@ -250,5 +253,161 @@ public static class SpectrogramRendererTests
         }
 
         Console.WriteLine("  PASS: FftSize change to 8192 does not throw and drops the magnitude history");
+    }
+
+    private static void ExpectArgumentOutOfRange(Action action, string caseName)
+    {
+        try
+        {
+            action();
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return;
+        }
+
+        throw new InvalidOperationException($"{caseName}: expected ArgumentOutOfRangeException was not thrown.");
+    }
+
+    private static void TestDbRangeRejectsEqualInvertedAndNonFiniteBounds()
+    {
+        // Defaults are MinDb -90 and MaxDb 0; every rejected assignment must leave both bounds unchanged.
+        var renderer = new SpectrogramRenderer(new ScopeTheme(), ColorMap.Viridis());
+
+        ExpectArgumentOutOfRange(() => renderer.MinDb = 0f, "MinDb equal to MaxDb");
+        ExpectArgumentOutOfRange(() => renderer.MaxDb = -90f, "MaxDb equal to MinDb");
+        ExpectArgumentOutOfRange(() => renderer.MinDb = 10f, "MinDb above MaxDb (inverted)");
+        ExpectArgumentOutOfRange(() => renderer.MaxDb = -100f, "MaxDb below MinDb (inverted)");
+        ExpectArgumentOutOfRange(() => renderer.MinDb = float.NaN, "MinDb NaN");
+        ExpectArgumentOutOfRange(() => renderer.MaxDb = float.NaN, "MaxDb NaN");
+        ExpectArgumentOutOfRange(() => renderer.MinDb = float.NegativeInfinity, "MinDb -Inf");
+        ExpectArgumentOutOfRange(() => renderer.MaxDb = float.PositiveInfinity, "MaxDb +Inf");
+
+        if (renderer.MinDb != -90f || renderer.MaxDb != 0f)
+        {
+            throw new InvalidOperationException(
+                $"Rejected DB range: bounds changed to {renderer.MinDb} .. {renderer.MaxDb}.");
+        }
+
+        // A valid pair still applies, and the normalization uses the new range.
+        renderer.MinDb = -120f;
+        renderer.MaxDb = -20f;
+        if (renderer.MinDb != -120f || renderer.MaxDb != -20f)
+        {
+            throw new InvalidOperationException("Valid DB range: bounds were not stored.");
+        }
+
+        Console.WriteLine("  PASS: MinDb/MaxDb reject equal, inverted and non-finite bounds and keep the previous range");
+    }
+
+    private static void TestSetDbRangeAcceptsRangeThatMovesPastCurrentBounds()
+    {
+        // Defaults are -90 .. 0. A range entirely above the current MaxDb only works if MaxDb moves first.
+        var renderer = new SpectrogramRenderer(new ScopeTheme(), ColorMap.Viridis());
+        renderer.SetDbRange(10f, 20f);
+        if (renderer.MinDb != 10f || renderer.MaxDb != 20f)
+        {
+            throw new InvalidOperationException(
+                $"SetDbRange above current range: expected 10 .. 20, got {renderer.MinDb} .. {renderer.MaxDb}.");
+        }
+
+        // A range entirely below the current MinDb only works if MinDb moves first.
+        renderer.SetDbRange(-200f, -150f);
+        if (renderer.MinDb != -200f || renderer.MaxDb != -150f)
+        {
+            throw new InvalidOperationException(
+                $"SetDbRange below current range: expected -200 .. -150, got {renderer.MinDb} .. {renderer.MaxDb}.");
+        }
+
+        ExpectArgumentOutOfRange(() => renderer.SetDbRange(-60f, -60f), "SetDbRange equal bounds");
+        ExpectArgumentOutOfRange(() => renderer.SetDbRange(float.NaN, 0f), "SetDbRange NaN");
+        if (renderer.MinDb != -200f || renderer.MaxDb != -150f)
+        {
+            throw new InvalidOperationException("SetDbRange rejected input: range must be unchanged.");
+        }
+
+        Console.WriteLine("  PASS: SetDbRange applies ranges that move past the current bounds and rejects invalid input");
+    }
+
+    private static void TestThemeSetterChangesGridColour()
+    {
+        // A colour map with fully transparent stops makes the cells invisible, so only the grid reaches the bitmap.
+        var clearMap = new ColorMap(new[] { SKColors.Transparent, SKColors.Transparent });
+        var renderer = new SpectrogramRenderer(GridTheme(Color.FromRgb(255, 0, 0)), clearMap)
+        {
+            FftSize = 512,
+            HistoryLength = 128, // two time markers, so one vertical grid line at the horizontal centre
+        };
+        renderer.PushSamples(AmplitudeFrame(512, 0.5f));
+
+        SKColor before = CentreGridLineColour(renderer);
+        ExpectColourClose(before, SKColors.Red, "Grid colour before Theme change");
+
+        renderer.Theme = GridTheme(Color.FromRgb(0, 0, 255));
+        SKColor after = CentreGridLineColour(renderer);
+        ExpectColourClose(after, SKColors.Blue, "Grid colour after Theme change");
+
+        ExpectArgumentNull(() => renderer.Theme = null!, "Theme null");
+        ExpectColourClose(CentreGridLineColour(renderer), SKColors.Blue, "Grid colour after rejected null Theme");
+
+        Console.WriteLine("  PASS: setting Theme changes the grid colour drawn by the spectrogram");
+    }
+
+    private static ScopeTheme GridTheme(Color gridColor)
+    {
+        return new ScopeTheme { GridColor = gridColor, GridThickness = 4f };
+    }
+
+    private static SKColor CentreGridLineColour(SpectrogramRenderer renderer)
+    {
+        // Canvas is 200 px wide, so the single time marker sits at x = 100 with a 2 px stroke.
+        using var bitmap = new SKBitmap(200, 100);
+        using var canvas = new SKCanvas(bitmap);
+        canvas.Clear(SKColors.Transparent);
+        renderer.Render(canvas, new SKRect(0, 0, 200, 100));
+
+        SKColor best = SKColors.Transparent;
+        for (int y = 0; y < bitmap.Height; y++)
+        {
+            SKColor pixel = bitmap.GetPixel(100, y);
+            if (pixel.Alpha > best.Alpha)
+            {
+                best = pixel;
+            }
+        }
+
+        if (best.Alpha == 0)
+        {
+            throw new InvalidOperationException("Grid colour: no grid pixels were drawn on the centre line.");
+        }
+
+        return best;
+    }
+
+    private static void ExpectColourClose(SKColor actual, SKColor expected, string caseName)
+    {
+        // Premultiplied storage rounds the colour channels slightly, so allow a small tolerance.
+        const int tolerance = 2;
+        if (Math.Abs(actual.Red - expected.Red) > tolerance
+            || Math.Abs(actual.Green - expected.Green) > tolerance
+            || Math.Abs(actual.Blue - expected.Blue) > tolerance)
+        {
+            throw new InvalidOperationException(
+                $"{caseName}: expected RGB {expected.Red},{expected.Green},{expected.Blue}, got {actual.Red},{actual.Green},{actual.Blue}.");
+        }
+    }
+
+    private static void ExpectArgumentNull(Action action, string caseName)
+    {
+        try
+        {
+            action();
+        }
+        catch (ArgumentNullException)
+        {
+            return;
+        }
+
+        throw new InvalidOperationException($"{caseName}: expected ArgumentNullException was not thrown.");
     }
 }
