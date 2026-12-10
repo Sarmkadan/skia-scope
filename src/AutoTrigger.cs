@@ -11,8 +11,9 @@ public sealed class AutoTrigger : ITrigger
 {
     private readonly ITrigger? _fallbackTrigger;
     private readonly TimeSpan _timeout;
+    private readonly Func<long> _timestampSource;
     private long _lastTriggerTimestamp;
-    private int? _lastTriggerIndex;
+    private bool _isWaitingForTrigger;
 
     /// <summary>
     /// Gets the fallback trigger that will be used when no trigger is found within the timeout.
@@ -25,12 +26,31 @@ public sealed class AutoTrigger : ITrigger
     public TimeSpan Timeout => _timeout;
 
     /// <summary>
+    /// Gets a value indicating whether the last <see cref="FindTriggerIndex"/> call found no edge and the timeout has
+    /// not expired yet. While <c>true</c>, the last call returned <c>null</c> and callers may keep the previous frame.
+    /// It is <c>false</c> after a call that returned an index or free-run (0). It is not updated for signals shorter
+    /// than two samples.
+    /// </summary>
+    public bool IsWaitingForTrigger => _isWaitingForTrigger;
+
+    /// <summary>
     /// Initializes a new instance of the <see cref="AutoTrigger"/> class.
     /// </summary>
     /// <param name="timeout">The elapsed duration without a trigger before falling back to free-run mode.</param>
     /// <param name="fallbackTrigger">Optional fallback trigger to use when conditions are met. If null, always returns free-run.</param>
     /// <exception cref="ArgumentOutOfRangeException">Thrown if timeout is negative or zero.</exception>
     public AutoTrigger(TimeSpan timeout, ITrigger? fallbackTrigger = null)
+        : this(timeout, fallbackTrigger, Stopwatch.GetTimestamp)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance with an injectable clock, so the timeout can be tested deterministically.
+    /// </summary>
+    /// <param name="timeout">The elapsed duration without a trigger before falling back to free-run mode.</param>
+    /// <param name="fallbackTrigger">Optional fallback trigger, or null.</param>
+    /// <param name="timestampSource">Clock in <see cref="Stopwatch"/> timestamp units.</param>
+    internal AutoTrigger(TimeSpan timeout, ITrigger? fallbackTrigger, Func<long> timestampSource)
     {
         if (timeout <= TimeSpan.Zero)
         {
@@ -39,18 +59,23 @@ public sealed class AutoTrigger : ITrigger
 
         _timeout = timeout;
         _fallbackTrigger = fallbackTrigger;
+        _timestampSource = timestampSource;
+        _lastTriggerTimestamp = timestampSource();
     }
 
     /// <summary>
-    /// Finds the optimal starting index for waveform alignment.
+    /// Finds the optimal starting index for waveform alignment, using standard scope "auto" behaviour.
     ///
-    /// In auto-trigger mode:
-    /// - If a trigger is found within the timeout window, returns that trigger index
-    /// - If no trigger is found within the timeout window, returns null (free-run mode)
-    /// - If fallbackTrigger is configured, uses it to find the trigger index
+    /// - If the fallback trigger finds an edge in this buffer, returns that index and records the time of the edge.
+    /// - If there is no edge and the timeout since the last edge (or since construction) has not expired, returns
+    ///   <c>null</c> and sets <see cref="IsWaitingForTrigger"/>, so callers can hold the previous frame.
+    /// - If the timeout has expired, returns 0 (free-run from the start of the buffer).
+    /// - Indices outside <c>[0, signal.Length)</c> reported by the fallback trigger are treated as "no edge".
+    ///   A returned index is always less than <c>signal.Length</c>.
     /// </summary>
     /// <param name="signal">The input signal to analyze for trigger conditions.</param>
-    /// <returns>The index where alignment should start, or null for free-run.</returns>
+    /// <returns>The index where alignment should start, 0 for free-run, or null while waiting for a trigger
+    /// (returned for signals shorter than two samples as well).</returns>
     /// <exception cref="ArgumentNullException">Thrown if signal is null.</exception>
     public int? FindTriggerIndex(ReadOnlySpan<float> signal)
     {
@@ -59,36 +84,28 @@ public sealed class AutoTrigger : ITrigger
             return null; // Not enough data for any trigger
         }
 
-        // Check if we have a valid trigger from the fallback trigger
+        long now = _timestampSource();
+
         if (_fallbackTrigger != null)
         {
             int? triggerIndex = _fallbackTrigger.FindTriggerIndex(signal);
-            if (triggerIndex.HasValue && triggerIndex.Value >= 0)
+            if (triggerIndex.HasValue && triggerIndex.Value >= 0 && triggerIndex.Value < signal.Length)
             {
-                _lastTriggerTimestamp = Stopwatch.GetTimestamp();
-                _lastTriggerIndex = triggerIndex.Value;
+                _lastTriggerTimestamp = now;
+                _isWaitingForTrigger = false;
                 return triggerIndex.Value;
             }
         }
 
-        // Check timeout: if we haven't had a trigger for longer than the timeout,
-        // fall back to free-run by returning null
-        if (_lastTriggerIndex.HasValue &&
-            Stopwatch.GetElapsedTime(_lastTriggerTimestamp, Stopwatch.GetTimestamp()) > _timeout)
+        if (Stopwatch.GetElapsedTime(_lastTriggerTimestamp, now) <= _timeout)
         {
-            // Reset to ensure we don't immediately fall back again
-            _lastTriggerIndex = null;
+            _isWaitingForTrigger = true;
             return null;
         }
 
-        // If we have a recent trigger, use it
-        if (_lastTriggerIndex.HasValue)
-        {
-            return _lastTriggerIndex.Value;
-        }
-
-        // No trigger found - fall back to free-run
-        return null;
+        // Timeout expired without an edge: free-run from the start of the buffer.
+        _isWaitingForTrigger = false;
+        return 0;
     }
 
     /// <summary>
