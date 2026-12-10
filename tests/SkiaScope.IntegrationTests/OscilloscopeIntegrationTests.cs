@@ -29,6 +29,7 @@ public sealed class OscilloscopeIntegrationTests
     private const int HalfSquarePeriodPairs = 32;
     private const int PixelTolerance = 4; // line width 1.5 px plus antialiasing
     private const int DifferenceThreshold = 32; // minimum per-channel difference that counts as trace
+    private const int TraceThreshold = 130; // brightest channel above this is trace (GridColor 60, TextColor 200)
     private const float DcOffset = 0.5f; // keeps the off-axis channel away from the axis lines
     private const string TraceInvisible = "Trace is drawn in GridColor, identical to the background (see class remarks).";
 
@@ -165,6 +166,65 @@ public sealed class OscilloscopeIntegrationTests
 
         Assert.False(horizontal.GetPixelSpan().SequenceEqual(vertical.GetPixelSpan()),
             "Left-driven and right-driven input rendered identical bitmaps.");
+    }
+
+    [Fact]
+    public void Lissajous_trace_is_drawn_inside_offset_bounds_only()
+    {
+        const int CanvasSize = 300;
+        var bounds = new SKRect(50, 50, 250, 250);
+
+        // Left sine on X, right cosine on Y: a full ellipse that stays inside the bounds.
+        float[] stereo = new float[PairCount * 2];
+        for (int n = 0; n < PairCount; n++)
+        {
+            float phase = 2f * MathF.PI * n / SinePeriodPairs;
+            stereo[n * 2] = MathF.Sin(phase);
+            stereo[n * 2 + 1] = MathF.Cos(phase);
+        }
+
+        var renderer = CreateRenderer();
+        renderer.PushSamples(stereo);
+
+        using var bitmap = new SKBitmap(CanvasSize, CanvasSize, SKColorType.Rgba8888, SKAlphaType.Premul);
+        using (var canvas = new SKCanvas(bitmap))
+        {
+            canvas.Clear(SKColors.Black);
+            renderer.Render(canvas, bounds);
+            canvas.Flush();
+        }
+
+        int traceInside = 0;
+        int traceOutside = 0;
+        for (int y = 0; y < CanvasSize; y++)
+        {
+            for (int x = 0; x < CanvasSize; x++)
+            {
+                if (!IsTraceColoured(bitmap.GetPixel(x, y)))
+                {
+                    continue;
+                }
+
+                if (bounds.Contains(x + 0.5f, y + 0.5f))
+                {
+                    traceInside++;
+                }
+                else
+                {
+                    traceOutside++;
+                }
+            }
+        }
+
+        Assert.True(traceInside > 0, "No trace-coloured pixels inside the offset bounds.");
+        Assert.True(traceOutside == 0, $"{traceOutside} trace-coloured pixels were drawn outside the bounds.");
+    }
+
+    // Trace is TextColor (200) and background is GridColor (60); anything above the midpoint is trace.
+    private static bool IsTraceColoured(SKColor pixel)
+    {
+        int brightest = Math.Max(pixel.Red, Math.Max(pixel.Green, pixel.Blue));
+        return brightest >= TraceThreshold;
     }
 
     private static OscilloscopeRenderer CreateRenderer()

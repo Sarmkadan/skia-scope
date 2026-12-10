@@ -22,6 +22,11 @@ public sealed class OscilloscopeRenderer : IScopeRenderer
     private bool _enableEdgeAlignment = false;
     private EdgeTrigger _edgeAlignmentTrigger = new(0.0f, 0.1f, 0);
     private int _sampleRate;
+    private readonly SKPaint _tracePaint = new()
+    {
+        IsAntialias = true,
+        Style = SKPaintStyle.Stroke
+    };
 
     /// <summary>
     /// Gets or sets the number of points to display.
@@ -280,10 +285,6 @@ public sealed class OscilloscopeRenderer : IScopeRenderer
             return;
         }
 
-        // Calculate center
-        float centerX = bounds.MidX;
-        float centerY = bounds.MidY;
-
         // Calculate scale to fit the data
         float maxX = 0;
         float maxY = 0;
@@ -298,20 +299,7 @@ public sealed class OscilloscopeRenderer : IScopeRenderer
             ? Math.Min(bounds.Width * 0.45f, bounds.Height * 0.45f) / maxExtent
             : 0f;
 
-        // Draw previous frame with persistence effect
-        if (_previousFrame != null && PersistenceAmount > 0 && _previousFrame.Width == (int)bounds.Width && _previousFrame.Height == (int)bounds.Height)
-        {
-            using (var persistencePaint = new SKPaint
-            {
-                Color = _theme.GridColor.WithAlpha((byte)(255 * PersistenceAmount)).ToSKColor(),
-                Style = SKPaintStyle.Fill
-            })
-            {
-                canvas.DrawBitmap(_previousFrame, bounds, persistencePaint);
-            }
-        }
-
-        // Draw grid background (use grid color for background)
+        // Background first, so the faded previous frame and the current frame are drawn over it.
         using (var bgPaint = new SKPaint
         {
             Color = _theme.GridColor.WithAlpha(255).ToSKColor(),
@@ -321,7 +309,77 @@ public sealed class OscilloscopeRenderer : IScopeRenderer
             canvas.DrawRect(bounds, bgPaint);
         }
 
-        // Draw axes
+        ReadOnlySpan<float> xTrace = xPoints.Slice(startIndex, alignedCount);
+        ReadOnlySpan<float> yTrace = yPoints.Slice(startIndex, alignedCount);
+
+        if (PersistenceAmount > 0)
+        {
+            RenderWithPersistence(canvas, bounds, xTrace, yTrace, scale);
+        }
+        else
+        {
+            // Dispose previous frame when persistence is disabled
+            _previousFrame?.Dispose();
+            _previousFrame = null;
+            DrawAxesAndTrace(canvas, bounds, xTrace, yTrace, scale);
+        }
+    }
+
+    /// <summary>
+    /// Draws the faded previous frame, then the current frame, and keeps the current frame for the next render.
+    /// </summary>
+    /// <param name="canvas">The canvas to render to.</param>
+    /// <param name="bounds">The bounds within which to render.</param>
+    /// <param name="xTrace">The aligned X points of the current frame.</param>
+    /// <param name="yTrace">The aligned Y points of the current frame.</param>
+    /// <param name="scale">The scale from data units to pixels.</param>
+    private void RenderWithPersistence(SKCanvas canvas, SKRect bounds, ReadOnlySpan<float> xTrace, ReadOnlySpan<float> yTrace, float scale)
+    {
+        int width = (int)bounds.Width;
+        int height = (int)bounds.Height;
+
+        SKBitmap layer;
+        if (_previousFrame == null || _previousFrame.Width != width || _previousFrame.Height != height)
+        {
+            // No usable previous frame (first frame, or bounds changed): start from an empty layer.
+            _previousFrame?.Dispose();
+            _previousFrame = new SKBitmap(width, height, SKColorType.Rgba8888, SKAlphaType.Premul);
+        }
+        else
+        {
+            using var persistencePaint = new SKPaint
+            {
+                Color = new SKColor(255, 255, 255, (byte)(255 * PersistenceAmount))
+            };
+            canvas.DrawBitmap(_previousFrame, bounds.Left, bounds.Top, persistencePaint);
+        }
+
+        layer = _previousFrame;
+
+        // The layer is translated to bounds origin, so the shared drawing code uses bounds coordinates.
+        using (var layerCanvas = new SKCanvas(layer))
+        {
+            layerCanvas.Clear(SKColors.Transparent);
+            layerCanvas.Translate(-bounds.Left, -bounds.Top);
+            DrawAxesAndTrace(layerCanvas, bounds, xTrace, yTrace, scale);
+        }
+
+        canvas.DrawBitmap(layer, bounds.Left, bounds.Top);
+    }
+
+    /// <summary>
+    /// Draws the centre axes and the trace from the aligned points.
+    /// </summary>
+    /// <param name="canvas">The canvas to render to.</param>
+    /// <param name="bounds">The bounds within which to render.</param>
+    /// <param name="xPoints">The aligned X points.</param>
+    /// <param name="yPoints">The aligned Y points.</param>
+    /// <param name="scale">The scale from data units to pixels.</param>
+    private void DrawAxesAndTrace(SKCanvas canvas, SKRect bounds, ReadOnlySpan<float> xPoints, ReadOnlySpan<float> yPoints, float scale)
+    {
+        float centerX = bounds.MidX;
+        float centerY = bounds.MidY;
+
         using (var axisPaint = new SKPaint
         {
             Color = _theme.GridColor.ToSKColor(),
@@ -336,124 +394,33 @@ public sealed class OscilloscopeRenderer : IScopeRenderer
             canvas.DrawLine(centerX, bounds.Top, centerX, bounds.Bottom, axisPaint);
         }
 
-        // Draw oscilloscope trace with fading
-        for (int i = 0; i < alignedCount; i++)
+        // The trace uses the theme's foreground colour (TextColor); GridColor is the background.
+        SKColor traceColor = _theme.TextColor.ToSKColor();
+        _tracePaint.StrokeWidth = LineWidth;
+
+        int count = xPoints.Length;
+        float prevX = 0f;
+        float prevY = 0f;
+        for (int i = 0; i < count; i++)
         {
-            float x = centerX + (xPoints[startIndex + i] * scale);
-            float y = centerY - (yPoints[startIndex + i] * scale); // Flip Y axis
+            float x = centerX + (xPoints[i] * scale);
+            float y = centerY - (yPoints[i] * scale); // Flip Y axis
 
-            float alpha = 1.0f;
-            if (i < alignedCount - 1)
-            {
-                // Calculate age-based alpha (older points are more transparent)
-                alpha = (float)Math.Pow(AlphaFalloff, alignedCount - i);
-            }
-
-            // Set alpha based on point age
-            using var linePaint = new SKPaint
-            {
-                Color = _theme.GridColor.WithAlpha((byte)(255 * alpha)).ToSKColor(),
-                StrokeWidth = LineWidth,
-                IsAntialias = true,
-                Style = SKPaintStyle.Stroke
-            };
+            // Older points are more transparent; the newest point is fully opaque.
+            float alpha = i < count - 1 ? (float)Math.Pow(AlphaFalloff, count - i) : 1.0f;
+            _tracePaint.Color = traceColor.WithAlpha((byte)(255 * alpha));
 
             if (i == 0)
             {
-                canvas.DrawPoint(x, y, linePaint);
+                canvas.DrawPoint(x, y, _tracePaint);
             }
             else
             {
-                canvas.DrawLine(xPoints[startIndex + i - 1] * scale + centerX,
-                centerY - (yPoints[startIndex + i - 1] * scale),
-                x, y, linePaint);
-            }
-        }
-
-        // Save current frame for next render if persistence is enabled
-        if (PersistenceAmount > 0)
-        {
-            if (_previousFrame == null || _previousFrame.Width != (int)bounds.Width || _previousFrame.Height != (int)bounds.Height)
-            {
-                _previousFrame?.Dispose();
-                _previousFrame = new SKBitmap((int)bounds.Width, (int)bounds.Height, SKColorType.Rgba8888, SKAlphaType.Premul);
+                canvas.DrawLine(prevX, prevY, x, y, _tracePaint);
             }
 
-            // Create a bitmap to store the frame
-            using (var frameBitmap = new SKBitmap((int)bounds.Width, (int)bounds.Height, SKColorType.Rgba8888, SKAlphaType.Premul))
-            using (var frameCanvas = new SKCanvas(frameBitmap))
-            {
-                // Draw the current frame to the bitmap
-                frameCanvas.Clear(SKColors.Transparent);
-
-                // Draw grid background
-                using (var bgPaint = new SKPaint
-                {
-                    Color = _theme.GridColor.WithAlpha(255).ToSKColor(),
-                    Style = SKPaintStyle.Fill
-                })
-                {
-                    frameCanvas.DrawRect(bounds, bgPaint);
-                }
-
-                // Draw axes
-                using (var axisPaint = new SKPaint
-                {
-                    Color = _theme.GridColor.ToSKColor(),
-                    StrokeWidth = _theme.GridThickness,
-                    IsAntialias = true,
-                    Style = SKPaintStyle.Stroke
-                })
-                {
-                    frameCanvas.DrawLine(bounds.Left, centerY, bounds.Right, centerY, axisPaint);
-                    frameCanvas.DrawLine(centerX, bounds.Top, centerX, bounds.Bottom, axisPaint);
-                }
-
-                // Draw oscilloscope trace with fading
-                for (int i = 0; i < alignedCount; i++)
-                {
-                    float x = centerX + (xPoints[startIndex + i] * scale);
-                    float y = centerY - (yPoints[startIndex + i] * scale);
-
-                    float alpha = 1.0f;
-                    if (i < alignedCount - 1)
-                    {
-                        alpha = (float)Math.Pow(AlphaFalloff, alignedCount - i);
-                    }
-
-                    using var linePaint = new SKPaint
-                    {
-                        Color = _theme.GridColor.WithAlpha((byte)(255 * alpha)).ToSKColor(),
-                        StrokeWidth = LineWidth,
-                        IsAntialias = true,
-                        Style = SKPaintStyle.Stroke
-                    };
-
-                    if (i == 0)
-                    {
-                        frameCanvas.DrawPoint(x, y, linePaint);
-                    }
-                    else
-                    {
-                        frameCanvas.DrawLine(xPoints[startIndex + i - 1] * scale + centerX,
-                        centerY - (yPoints[startIndex + i - 1] * scale),
-                        x, y, linePaint);
-                    }
-                }
-
-                // Copy to previous frame
-                using (var prevCanvas = new SKCanvas(_previousFrame))
-                {
-                    prevCanvas.Clear(SKColors.Transparent);
-                    prevCanvas.DrawBitmap(frameBitmap, 0, 0);
-                }
-            }
-        }
-        else
-        {
-            // Dispose previous frame when persistence is disabled
-            _previousFrame?.Dispose();
-            _previousFrame = null;
+            prevX = x;
+            prevY = y;
         }
     }
 
