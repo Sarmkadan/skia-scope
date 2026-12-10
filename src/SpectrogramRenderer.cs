@@ -738,53 +738,61 @@ public sealed class SpectrogramRenderer : IScopeRenderer
         // Calculate column width
         float columnWidth = bounds.Width / columnsToRender;
 
-        // Draw spectrogram columns from oldest to newest (right to left)
-        float binHeight = bounds.Height / _magnitudeBins;
-        Span<float> magnitudes = stackalloc float[_magnitudeBins];
-        for (int col = 0; col < columnsToRender; col++)
+        // Snapshot the displayed window once (oldest column first) instead of re-reading the ring per column
+        float[] rented = ArrayPool<float>.Shared.Rent(displayColumns * _magnitudeBins);
+        try
         {
-            // Calculate starting position in buffer (oldest columns first)
-            int bufferIndex = availableColumns - displayColumns + col;
-            int magnitudeStart = bufferIndex * _magnitudeBins;
+            Span<float> history = rented.AsSpan(0, displayColumns * _magnitudeBins);
+            _magnitudeBuffer.ReadLatest(history);
 
-            // Read magnitude column from buffer by reading the latest columns
-            ReadColumnAt(magnitudeStart, magnitudes);
-
-            // Calculate column X position (right to left)
-            float x = bounds.Right - ((col + 1) * columnWidth);
-            float colLeft = x;
-            float colRight = Math.Min(x + columnWidth, bounds.Right);
-
-            // Skip if column is too narrow
-            if (colRight - colLeft < 0.5f)
+            // Draw spectrogram columns from oldest to newest (right to left)
+            float binHeight = bounds.Height / _magnitudeBins;
+            Span<float> magnitudes = stackalloc float[_magnitudeBins];
+            for (int col = 0; col < columnsToRender; col++)
             {
-                continue;
-            }
+                // Column 0 is the oldest column of the displayed window; its age is the distance from the newest
+                ReadColumnAt(history, displayColumns - 1 - col, magnitudes);
 
-            // Apply alpha based on age (older columns are more transparent); constant per column
-            float ageRatio = (float)col / columnsToRender;
-            byte alpha = (byte)(255 * MathF.Pow(AlphaFalloff, ageRatio * 10));
+                // Calculate column X position (right to left)
+                float x = bounds.Right - ((col + 1) * columnWidth);
+                float colLeft = x;
+                float colRight = Math.Min(x + columnWidth, bounds.Right);
 
-            // Draw each frequency bin as a vertical rectangle
-            for (int bin = 0; bin < _magnitudeBins; bin++)
-            {
-                float yTop = bounds.Bottom - ((bin + 1) * binHeight);
-                float yBottom = bounds.Bottom - (bin * binHeight);
-
-                // Clamp to bounds
-                yTop = Math.Max(yTop, bounds.Top);
-                yBottom = Math.Min(yBottom, bounds.Bottom);
-
-                // Skip if bin is too small
-                if (yBottom - yTop < 0.5f)
+                // Skip if column is too narrow
+                if (colRight - colLeft < 0.5f)
                 {
                     continue;
                 }
 
-                // Map magnitude to color using the color map, then apply the column alpha
-                _cellPaint.Color = _colorMap.Map(magnitudes[bin]).WithAlpha(alpha);
-                canvas.DrawRect(colLeft, yTop, colRight - colLeft, yBottom - yTop, _cellPaint);
+                // Apply alpha based on age (older columns are more transparent); constant per column
+                float ageRatio = (float)col / columnsToRender;
+                byte alpha = (byte)(255 * MathF.Pow(AlphaFalloff, ageRatio * 10));
+
+                // Draw each frequency bin as a vertical rectangle
+                for (int bin = 0; bin < _magnitudeBins; bin++)
+                {
+                    float yTop = bounds.Bottom - ((bin + 1) * binHeight);
+                    float yBottom = bounds.Bottom - (bin * binHeight);
+
+                    // Clamp to bounds
+                    yTop = Math.Max(yTop, bounds.Top);
+                    yBottom = Math.Min(yBottom, bounds.Bottom);
+
+                    // Skip if bin is too small
+                    if (yBottom - yTop < 0.5f)
+                    {
+                        continue;
+                    }
+
+                    // Map magnitude to color using the color map, then apply the column alpha
+                    _cellPaint.Color = _colorMap.Map(magnitudes[bin]).WithAlpha(alpha);
+                    canvas.DrawRect(colLeft, yTop, colRight - colLeft, yBottom - yTop, _cellPaint);
+                }
             }
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(rented);
         }
 
         // Draw grid overlay
@@ -792,38 +800,28 @@ public sealed class SpectrogramRenderer : IScopeRenderer
     }
 
     /// <summary>
-    /// Reads a column of magnitudes from the buffer at a specific position.
+    /// Copies the magnitude column of the given age from a history snapshot.
     /// </summary>
-    /// <param name="columnIndex">The column index to read.</param>
-    /// <param name="destination">The span to store the magnitudes in.</param>
-    private void ReadColumnAt(int columnIndex, Span<float> destination)
+    /// <param name="history">Whole columns in chronological order, oldest first, each <c>_magnitudeBins</c> long.</param>
+    /// <param name="age">Distance from the newest column: 0 is the newest, <c>history.Length / _magnitudeBins - 1</c> is the oldest.</param>
+    /// <param name="destination">The span to store the magnitudes in; must be <c>_magnitudeBins</c> long.</param>
+    /// <exception cref="ArgumentException">Thrown if <paramref name="destination"/> has the wrong length.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">Thrown if <paramref name="age"/> is outside the snapshot.</exception>
+    private void ReadColumnAt(ReadOnlySpan<float> history, int age, Span<float> destination)
     {
         if (destination.Length != _magnitudeBins)
         {
             throw new ArgumentException($"Destination span must have length {_magnitudeBins}", nameof(destination));
         }
 
-        // Read the latest columns and find the one at columnIndex
-        Span<float> tempBuffer = stackalloc float[_magnitudeBins];
-        int columnsRead = 0;
-
-        // We need to read all columns and find the one at columnIndex
-        // This is not the most efficient but works with the current RingBuffer
-        int columnsToSkip = columnIndex;
-        while (columnsRead < columnsToSkip && _magnitudeBuffer.Count >= _magnitudeBins)
+        int columnCount = history.Length / _magnitudeBins;
+        if ((uint)age >= (uint)columnCount)
         {
-            _magnitudeBuffer.ReadLatest(tempBuffer);
-            columnsRead++;
+            throw new ArgumentOutOfRangeException(nameof(age), age, $"Age must be in [0, {columnCount - 1}]");
         }
 
-        if (columnsRead == columnIndex && _magnitudeBuffer.Count >= _magnitudeBins)
-        {
-            _magnitudeBuffer.ReadLatest(destination);
-        }
-        else
-        {
-            destination.Clear();
-        }
+        int start = (columnCount - 1 - age) * _magnitudeBins;
+        history.Slice(start, _magnitudeBins).CopyTo(destination);
     }
 
     /// <summary>

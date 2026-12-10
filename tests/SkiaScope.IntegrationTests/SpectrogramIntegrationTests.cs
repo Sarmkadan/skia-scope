@@ -60,6 +60,40 @@ public sealed class SpectrogramIntegrationTests
     }
 
     [Fact]
+    public void Low_then_high_tone_puts_each_half_peak_at_its_own_height()
+    {
+        const float lowHz = 200f;
+        const float highHz = 4000f;
+        float[] low = GenerateSine(lowHz, ToneAmplitude, FftSize * FrameCount);
+        float[] high = GenerateSine(highHz, ToneAmplitude, FftSize * FrameCount);
+        var renderer = CreateRenderer();
+        // Raise the dB ceiling so the tones (about 41 dB) are not clipped; clipped bins tie and hide the peak.
+        renderer.MaxDb = 60f;
+        PushFrames(renderer, low);
+        PushFrames(renderer, high);
+
+        using SKBitmap bitmap = RenderToBitmap(renderer, ImageWidth, ImageHeight);
+
+        SKColor[] pixels = bitmap.Pixels;
+        int leftRow = IndexOfMax(HalfRowMeanLuma(pixels, ImageWidth, ImageHeight, 0, ImageWidth / 2));
+        int rightRow = IndexOfMax(HalfRowMeanLuma(pixels, ImageWidth, ImageHeight, ImageWidth / 2, ImageWidth));
+
+        // The two tones occupy different frequency rows, so the halves must peak at different heights.
+        const int minRowGap = 2 * BinTolerance * (ImageHeight / (FftSize / 2 + 1)) + 1;
+        Assert.True(Math.Abs(leftRow - rightRow) >= minRowGap,
+            $"Both halves peak at row {leftRow} / {rightRow}; expected the low and high tones at different heights.");
+
+        // Each half must peak on one of the two tones (which half holds which tone is not asserted here).
+        int lowBin = (int)Math.Round(lowHz * FftSize / (double)SampleRate);
+        int highBin = (int)Math.Round(highHz * FftSize / (double)SampleRate);
+        int leftBin = RowToBin(leftRow, ImageHeight);
+        int rightBin = RowToBin(rightRow, ImageHeight);
+        Assert.True(
+            (IsNear(leftBin, lowBin) && IsNear(rightBin, highBin)) || (IsNear(leftBin, highBin) && IsNear(rightBin, lowBin)),
+            $"Halves peak at bins {leftBin} and {rightBin}; expected {lowBin} (low) and {highBin} (high).");
+    }
+
+    [Fact]
     public void Silent_buffer_renders_background_only_image()
     {
         float[] pcm = new float[FftSize * FrameCount]; // all zeros
@@ -146,6 +180,27 @@ public sealed class SpectrogramIntegrationTests
 
         return means;
     }
+
+    // Like RowMeanLuma, but averages only columns in [fromX, toX).
+    private static float[] HalfRowMeanLuma(SKColor[] pixels, int width, int height, int fromX, int toX)
+    {
+        var means = new float[height];
+        for (int y = 0; y < height; y++)
+        {
+            long sum = 0;
+            for (int x = fromX; x < toX; x++)
+            {
+                SKColor p = pixels[y * width + x];
+                sum += p.Red + p.Green + p.Blue;
+            }
+
+            means[y] = sum / (float)(toX - fromX);
+        }
+
+        return means;
+    }
+
+    private static bool IsNear(int bin, int expectedBin) => Math.Abs(bin - expectedBin) <= BinTolerance;
 
     // Bin 0 is drawn at the bottom of the image; each bin spans height / binCount rows.
     private static int RowToBin(int row, int height)

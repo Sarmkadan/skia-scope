@@ -10,16 +10,17 @@ namespace SkiaScope.IntegrationTests;
 /// Golden-hash regression for <see cref="SpectrogramRenderer"/>: the SHA-256 of the rendered
 /// RGBA pixels must stay identical across refactors that are meant to be visually neutral
 /// (allocation reuse, paint caching). The hashes were captured from the implementation before
-/// the allocation-reduction change.
+/// the allocation-reduction change; scenarios 0 and 2 were re-captured after the column-history
+/// fix in the full redraw path (previously every column was drawn from the newest frame).
 /// </summary>
 public sealed class SpectrogramRenderHashTests
 {
     private const int SampleRate = 44100;
 
     [Theory]
-    [InlineData(0, "E61BACB283D1DDA3E70D2A9E13BEC655330A661C097420EB8D0EBEAC3FEE57D0")]
+    [InlineData(0, "0E7CB5EFB57A2B07F5F28724C18E9139E21D598FCC97E74F1765AD0B368AA626")]
     [InlineData(1, "D5126696614BF0326DF823FB9D420ACCA31675DE80F5048178EC9ED124365E25")]
-    [InlineData(2, "3B7FF1FAB865F2B1D310E54E73468904D3E8F819BA988D7F90EDF421A10ADB58")]
+    [InlineData(2, "009942462891B3B4F07F1BD67B2DCC8338640A98CCAE4B7B9BC55E04CA3A4A4C")]
     [InlineData(3, "37E6C829202D16516C1A10C2C94BB3141C9B19D9A5582510A37A3F2F27A88B5B")]
     public void Rendered_pixels_match_golden_hash(int scenario, string expectedHash)
     {
