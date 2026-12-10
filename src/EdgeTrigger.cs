@@ -10,12 +10,10 @@ namespace SkiaScope;
 /// </summary>
 /// <remarks>
 /// <para>
-/// <b>Edge direction:</b> only rising edges trigger. Falling edges are ignored. A trigger fires on the first
-/// pair of consecutive samples where the first sample is at or below the lower band edge
-/// (<c>Threshold - Hysteresis</c>) and the second sample is at or above the upper band edge
-/// (<c>Threshold + Hysteresis</c>). Because the test compares only adjacent samples, a signal must cross the
-/// whole band in a single sample step; a slower ramp that passes through the band one sample at a time does
-/// not trigger.
+/// <b>Edge direction:</b> only rising edges trigger. Falling edges are ignored. The trigger arms on the first
+/// sample at or below the lower band edge (<c>Threshold - Hysteresis</c>) and fires on the first later sample at
+/// or above the upper band edge (<c>Threshold + Hysteresis</c>). Samples inside the band keep it armed, so a
+/// slow ramp that crosses the band over many samples still triggers. Noise that stays inside the band does not.
 /// </para>
 /// <para>
 /// <b>Hysteresis:</b> the requested hysteresis is clamped to at most half of <c>|Threshold|</c>, so the band
@@ -53,7 +51,6 @@ public sealed class EdgeTrigger : ITrigger
     private readonly float _threshold;
     private readonly float _hysteresis;
     private readonly int _holdoffSamples;
-    private int _lastTriggerIndex = -1;
 
     /// <summary>
     /// Gets the level that a rising edge must cross. Any finite value is accepted; audio is normally in the range -1 to 1.
@@ -67,7 +64,8 @@ public sealed class EdgeTrigger : ITrigger
     public float Hysteresis => _hysteresis;
 
     /// <summary>
-    /// Gets the minimum number of samples between consecutive triggers. A value of 0 disables holdoff.
+    /// Gets the holdoff passed to the constructor, in samples. <see cref="FindTriggerIndex"/> reports only the first
+    /// rising edge of each buffer, so this value does not change its result.
     /// </summary>
     public int HoldoffSamples => _holdoffSamples;
 
@@ -84,7 +82,8 @@ public sealed class EdgeTrigger : ITrigger
     /// to the threshold.
     /// </param>
     /// <param name="holdoffSamples">
-    /// Minimum number of samples between triggers. Must be non-negative. The default is 0 (no holdoff).
+    /// Holdoff in samples. Must be non-negative. The default is 0. Validated and exposed through <see cref="HoldoffSamples"/>,
+    /// but it does not change <see cref="FindTriggerIndex"/>, which reports only the first edge of each buffer.
     /// </param>
     /// <exception cref="ArgumentOutOfRangeException">
     /// Thrown if <paramref name="threshold"/> is NaN or infinite, <paramref name="hysteresis"/> is negative, NaN or
@@ -118,10 +117,9 @@ public sealed class EdgeTrigger : ITrigger
     /// </summary>
     /// <remarks>
     /// <para>
-    /// The index of the most recent trigger is kept between calls and is never cleared. The holdoff therefore applies
-    /// across calls, and a stored index is compared against indices of the current <paramref name="signal"/>. For
-    /// independent frames, use a new <see cref="EdgeTrigger"/> per frame, or accept that a previous trigger can
-    /// suppress edges early in the next frame.
+    /// Each call is independent: no state is kept between calls, so repeated calls with the same
+    /// <paramref name="signal"/> return the same index, and a trigger in one buffer never affects the next buffer.
+    /// Only the first qualifying edge in the buffer is reported.
     /// </para>
     /// <para>
     /// This method is not thread-safe. See the class remarks.
@@ -147,37 +145,29 @@ public sealed class EdgeTrigger : ITrigger
 
         float lowerThreshold = _threshold - _hysteresis;
         float upperThreshold = _threshold + _hysteresis;
-
-        // Cache fields to locals for faster access and potential register allocation
-        int lastTriggerIndex = _lastTriggerIndex;
-        int holdoffSamples = _holdoffSamples;
         int length = signal.Length;
 
         // Use ref to eliminate bounds checks in the loop
         ref float start = ref MemoryMarshal.GetReference(signal);
-        bool wasInLowerBand = start < lowerThreshold;
 
-        for (int i = 0; i < length - 1; i++)
+        // Schmitt trigger: armIndex is -1 while disarmed. A sample at or below the lower edge arms the trigger
+        // and records its index; samples inside the band leave the state unchanged; the first sample at or above
+        // the upper edge while armed fires and returns the most recent arming index.
+        int armIndex = -1;
+
+        for (int i = 0; i < length; i++)
         {
-            ref float current = ref Unsafe.Add(ref start, i);
-            ref float next = ref Unsafe.Add(ref start, i + 1);
+            float sample = Unsafe.Add(ref start, i);
 
-            // Check holdoff first to skip edge detection when not needed
-            bool isAfterHoldoff = lastTriggerIndex < 0 || i >= lastTriggerIndex + holdoffSamples;
-
-            if (isAfterHoldoff)
+            if (armIndex >= 0 && sample >= upperThreshold)
             {
-                // Check for rising edge: was in lower band, current <= lower, next >= upper
-                if (wasInLowerBand && current <= lowerThreshold && next >= upperThreshold)
-                {
-                    lastTriggerIndex = i;
-                    _lastTriggerIndex = lastTriggerIndex;
-                    return i;
-                }
+                return armIndex;
             }
 
-            // Update state for next iteration
-            wasInLowerBand = current < lowerThreshold;
+            if (sample <= lowerThreshold)
+            {
+                armIndex = i;
+            }
         }
 
         return null;
