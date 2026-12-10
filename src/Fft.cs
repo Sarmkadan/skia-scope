@@ -7,6 +7,9 @@ namespace SkiaScope;
 
 /// <summary>
 /// Specifies the window function to apply before FFT computation.
+/// Window functions reduce spectral leakage by tapering the input signal
+/// at the boundaries. Different windows trade off main-lobe width against
+/// side-lobe suppression.
 /// </summary>
 public enum FftWindow
 {
@@ -34,6 +37,12 @@ public enum FftWindow
 /// <summary>
 /// Computes the frequency spectrum of real‑valued audio buffers using an
 /// iterative radix‑2 Cooley‑Tukey Fast Fourier Transform.
+///
+/// The transform operates in‑place on paired real/imaginary buffers and
+/// uses pre‑computed twiddle factors for each butterfly stage. Bit-reversal
+/// permutation is applied first, followed by successive doubling stages
+/// (len = 2, 4, 8, …, N) where each stage performs butterfly operations
+/// with twiddle factors W_N^k = e^{-2πi·k/len}.
 /// </summary>
 public sealed class Fft
 {
@@ -48,12 +57,17 @@ public sealed class Fft
     /// Initializes a new instance of the <see cref="Fft"/> class.
     /// </summary>
     /// <param name="size">
-    /// The number of samples processed per transform. Must be a positive power of two.
+    /// The number of samples processed per transform. Must be a positive power of two
+    /// (e.g. 64, 128, 256, 512, 1024, 2048, ...). The radix-2 Cooley‑Tukey decomposition
+    /// requires this constraint for the bit‑reversal permutation and butterfly stages.
     /// </param>
     /// <param name="window">
     /// The window function to apply before FFT computation. Defaults to <see cref="FftWindow.Hann"/>.
+    /// Coefficients are pre‑computed once at construction and reused across calls.
     /// </param>
-    /// <exception cref="ArgumentException"><paramref name="size"/> is not a positive power of two.</exception>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="size"/> is not a positive power of two or is less than 1.
+    /// </exception>
     [JsonConstructor]
     public Fft(int size = 1024, FftWindow window = FftWindow.Hann)
     {
@@ -80,7 +94,8 @@ public sealed class Fft
     }
 
     /// <summary>
-    /// Gets the number of samples processed per transform.
+    /// Gets the number of samples processed per transform (the FFT size).
+    /// Must be a power of two; set at construction and immutable.
     /// </summary>
     public int Size { get; }
 
@@ -88,12 +103,15 @@ public sealed class Fft
     /// Computes the magnitude spectrum for the given audio samples.
     /// </summary>
     /// <param name="samples">
-    /// The input samples. If shorter than <see cref="Size"/> the remainder is zero‑padded;
-    /// if longer, only the first <see cref="Size"/> samples are used.
+    /// The input samples. Must be non-empty. If shorter than <see cref="Size"/> the remainder
+    /// is zero-padded; if longer, only the first <see cref="Size"/> samples are used.
+    /// Samples should be normalized to the range [-1, 1] for meaningful magnitude values.
     /// </param>
     /// <returns>
     /// An array of length <c>Size / 2 + 1</c> containing the magnitude of each
-    /// non‑negative frequency bin (bin 0 is DC, the last bin is Nyquist).
+    /// non-negative frequency bin (bin 0 is DC, the last bin is Nyquist at SampleRate/2).
+    /// The algorithm applies the configured window, performs an in-place iterative radix-2
+    /// Cooley-Tukey FFT, then computes sqrt(re^2 + im^2) for each bin.
     /// </returns>
     /// <exception cref="ArgumentException">
     /// <paramref name="samples"/> is empty (length 0).
@@ -105,15 +123,18 @@ public sealed class Fft
     /// Computes the magnitude spectrum for the given audio samples, observing a cancellation token.
     /// </summary>
     /// <param name="samples">
-    /// The input samples. If shorter than <see cref="Size"/> the remainder is zero‑padded;
-    /// if longer, only the first <see cref="Size"/> samples are used.
+    /// The input samples. Must be non-empty. If shorter than <see cref="Size"/> the remainder
+    /// is zero-padded; if longer, only the first <see cref="Size"/> samples are used.
+    /// Samples should be normalized to the range [-1, 1] for meaningful magnitude values.
     /// </param>
     /// <param name="ct">
     /// The token to observe. Checked before the transform starts and at every butterfly stage boundary.
     /// </param>
     /// <returns>
     /// An array of length <c>Size / 2 + 1</c> containing the magnitude of each
-    /// non‑negative frequency bin (bin 0 is DC, the last bin is Nyquist).
+    /// non-negative frequency bin (bin 0 is DC, the last bin is Nyquist at SampleRate/2).
+    /// The algorithm applies the configured window, performs an in-place iterative radix-2
+    /// Cooley-Tukey FFT, then computes sqrt(re^2 + im^2) for each bin.
     /// </returns>
     /// <exception cref="ArgumentException">
     /// <paramref name="samples"/> is empty (length 0).
@@ -151,8 +172,9 @@ public sealed class Fft
     /// Computes the magnitude spectrum and writes results into the provided output span.
     /// </summary>
     /// <param name="samples">
-    /// The input samples. If shorter than <see cref="Size"/> the remainder is zero‑padded;
-    /// if longer, only the first <see cref="Size"/> samples are used.
+    /// The input samples. Must be non-empty. If shorter than <see cref="Size"/> the remainder
+    /// is zero-padded; if longer, only the first <see cref="Size"/> samples are used.
+    /// Samples should be normalized to the range [-1, 1] for meaningful magnitude values.
     /// </param>
     /// <param name="magnitudes">
     /// The span to write magnitude results into. Must have length of at least <c>Size / 2 + 1</c>.
@@ -167,8 +189,9 @@ public sealed class Fft
     /// Computes the magnitude spectrum into the provided output span, observing a cancellation token.
     /// </summary>
     /// <param name="samples">
-    /// The input samples. If shorter than <see cref="Size"/> the remainder is zero‑padded;
-    /// if longer, only the first <see cref="Size"/> samples are used.
+    /// The input samples. Must be non-empty. If shorter than <see cref="Size"/> the remainder
+    /// is zero-padded; if longer, only the first <see cref="Size"/> samples are used.
+    /// Samples should be normalized to the range [-1, 1] for meaningful magnitude values.
     /// </param>
     /// <param name="magnitudes">
     /// The span to write magnitude results into. Must have length of at least <c>Size / 2 + 1</c>.
@@ -212,11 +235,25 @@ public sealed class Fft
     }
 
     /// <summary>
-    /// Performs an in‑place iterative radix‑2 Cooley‑Tukey FFT on the given real and
+    /// Performs an in-place iterative radix-2 Cooley-Tukey FFT on the given real and
     /// imaginary components.
     /// </summary>
-    /// <param name="real">The real components; overwritten with the transform's real part.</param>
-    /// <param name="imaginary">The imaginary components; overwritten with the transform's imaginary part.</param>
+    /// <remarks>
+    /// The algorithm first applies a bit-reversal permutation to both spans, then runs
+    /// log2(N) butterfly stages (len = 2, 4, 8, ..., N) using pre-computed twiddle
+    /// factors. The transform is computed in place: no additional buffers are allocated
+    /// and the input contents are destroyed. Both spans must have length exactly
+    /// <see cref="Size"/> (enforced with <see cref="ArgumentException"/>).
+    /// </remarks>
+    /// <param name="real">
+    /// The real components. Must have length exactly <see cref="Size"/>. On entry, the
+    /// time-domain real part; on return, overwritten with the transform's real part.
+    /// </param>
+    /// <param name="imaginary">
+    /// The imaginary components. Must have length exactly <see cref="Size"/>. On entry,
+    /// the time-domain imaginary part (zero for a purely real signal); on return,
+    /// overwritten with the transform's imaginary part.
+    /// </param>
     /// <exception cref="ArgumentException">
     /// <paramref name="real"/> or <paramref name="imaginary"/> does not have length equal to <see cref="Size"/>.
     /// </exception>
@@ -224,13 +261,26 @@ public sealed class Fft
         => Transform(real, imaginary, CancellationToken.None);
 
     /// <summary>
-    /// Performs an in‑place iterative radix‑2 Cooley‑Tukey FFT on the given real and
+    /// Performs an in-place iterative radix-2 Cooley-Tukey FFT on the given real and
     /// imaginary components, observing a cancellation token.
     /// </summary>
-    /// <param name="real">The real components; overwritten with the transform's real part.</param>
-    /// <param name="imaginary">The imaginary components; overwritten with the transform's imaginary part.</param>
+    /// <remarks>
+    /// The algorithm first applies a bit-reversal permutation to both spans, then runs
+    /// log2(N) butterfly stages (len = 2, 4, 8, ..., N) using pre-computed twiddle
+    /// factors. The transform is computed in place: no additional buffers are allocated
+    /// and the input contents are destroyed.
+    /// </remarks>
+    /// <param name="real">
+    /// The real components. Must have length exactly <see cref="Size"/>. On entry, the
+    /// time-domain real part; on return, overwritten with the transform's real part.
+    /// </param>
+    /// <param name="imaginary">
+    /// The imaginary components. Must have length exactly <see cref="Size"/>. On entry,
+    /// the time-domain imaginary part (zero for a purely real signal); on return,
+    /// overwritten with the transform's imaginary part.
+    /// </param>
     /// <param name="ct">
-    /// The token to observe. Checked before the bit‑reversal permutation and at the start of every
+    /// The token to observe. Checked before the bit-reversal permutation and at the start of every
     /// butterfly stage (one check per stage, never inside the butterfly loops).
     /// </param>
     /// <exception cref="ArgumentException">
@@ -238,7 +288,7 @@ public sealed class Fft
     /// </exception>
     /// <exception cref="OperationCanceledException">
     /// <paramref name="ct"/> was canceled. <paramref name="real"/> and <paramref name="imaginary"/> are
-    /// left partially transformed and must be discarded or re‑filled before further use.
+    /// left partially transformed and must be discarded or re-filled before further use.
     /// </exception>
     public void Transform(Span<float> real, Span<float> imaginary, CancellationToken ct)
     {
@@ -417,10 +467,18 @@ public sealed class Fft
     /// <summary>
     /// Gets the window function coefficients for the specified window type.
     /// </summary>
-    /// <param name="window">The window function type.</param>
-    /// <returns>An array of window coefficients.</returns>
+    /// <remarks>
+    /// Coefficients are computed on demand using the same formulas as the constructor's
+    /// pre-computation. The returned array has length equal to <see cref="Size"/>.
+    /// Supported window types: <see cref="FftWindow.None"/> (rectangular, all 1.0),
+    /// <see cref="FftWindow.Hann"/>, <see cref="FftWindow.Hamming"/>. <see cref="FftWindow.Blackman"/>
+    /// is not supported by this method (throws <see cref="ArgumentOutOfRangeException"/>).
+    /// </remarks>
+    /// <param name="window">The window function type. Must be a valid <see cref="FftWindow"/> value.</param>
+    /// <returns>An array of window coefficients of length <see cref="Size"/>.</returns>
     /// <exception cref="ArgumentOutOfRangeException">
-    /// Thrown if <paramref name="window"/> is not a valid <see cref="FftWindow"/> value.
+    /// Thrown if <paramref name="window"/> is not a valid <see cref="FftWindow"/> value
+    /// or is <see cref="FftWindow.Blackman"/> (not implemented in this method).
     /// </exception>
     public float[] GetWindowCoefficients(FftWindow window)
     {
