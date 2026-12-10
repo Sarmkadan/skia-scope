@@ -14,6 +14,8 @@ public static class SpectrogramRendererTests
         TestComputeColumnValidBuffersDoNotThrow();
         TestScopeRenderExceptionMessageIncludesContext();
         TestPushSamplesAndRenderValidFrame();
+        TestHistoryLengthChangeKeepsNewestColumnsInOrder();
+        TestFftSizeChangeDropsHistoryWithoutThrowing();
         Console.WriteLine("SpectrogramRendererTests completed successfully.");
     }
 
@@ -137,5 +139,116 @@ public static class SpectrogramRendererTests
         renderer.Render(canvas, new SKRect(0, 0, 200, 100));
 
         Console.WriteLine("  PASS: PushSamples and Render complete on a valid frame without wrapping");
+    }
+
+    private static float[] AmplitudeFrame(int size, float amplitude)
+    {
+        var samples = new float[size];
+        for (int i = 0; i < size; i++)
+        {
+            samples[i] = amplitude * MathF.Sin(2f * MathF.PI * 1000f * i / 48000f);
+        }
+
+        return samples;
+    }
+
+    private static void ExpectEqualColumns(ReadOnlySpan<float> actual, ReadOnlySpan<float> expected, string caseName)
+    {
+        if (!actual.SequenceEqual(expected))
+        {
+            throw new InvalidOperationException(
+                $"{caseName}: history columns differ (actual {actual.Length} values, expected {expected.Length}).");
+        }
+    }
+
+    private static void TestHistoryLengthChangeKeepsNewestColumnsInOrder()
+    {
+        const int bins = 512 / 2 + 1;
+
+        // Wide dB range so that the amplitude ramp produces distinct, unclamped column values.
+        var renderer = new SpectrogramRenderer(new ScopeTheme(), ColorMap.Viridis())
+        {
+            FftSize = 512,
+            HistoryLength = 128,
+            MinDb = -200f,
+            MaxDb = 100f,
+        };
+
+        for (int k = 0; k < 100; k++)
+        {
+            renderer.PushSamples(AmplitudeFrame(512, 0.01f * (k + 1)));
+        }
+
+        float[] full = renderer.SnapshotMagnitudeHistory();
+        if (full.Length != 100 * bins)
+        {
+            throw new InvalidOperationException($"History precondition: expected {100 * bins} values, got {full.Length}.");
+        }
+
+        if (full.AsSpan(0, bins).SequenceEqual(full.AsSpan(99 * bins, bins)))
+        {
+            throw new InvalidOperationException("History precondition: oldest and newest columns must differ.");
+        }
+
+        // Shrink: the newest 64 of the 100 columns remain, in the same order.
+        renderer.HistoryLength = 64;
+        float[] shrunk = renderer.SnapshotMagnitudeHistory();
+        if (shrunk.Length != 64 * bins)
+        {
+            throw new InvalidOperationException($"Shrink: expected {64 * bins} values, got {shrunk.Length}.");
+        }
+
+        ExpectEqualColumns(shrunk, full.AsSpan(36 * bins), "Shrink HistoryLength 128 -> 64");
+
+        // Grow: nothing is lost and no columns are invented.
+        renderer.HistoryLength = 256;
+        float[] grown = renderer.SnapshotMagnitudeHistory();
+        ExpectEqualColumns(grown, shrunk, "Grow HistoryLength 64 -> 256");
+
+        // New frames append after the kept columns, so the newest column is the last one pushed.
+        renderer.PushSamples(AmplitudeFrame(512, 1.5f));
+        float[] appended = renderer.SnapshotMagnitudeHistory();
+        if (appended.Length != 65 * bins)
+        {
+            throw new InvalidOperationException($"Grow then push: expected {65 * bins} values, got {appended.Length}.");
+        }
+
+        ExpectEqualColumns(appended.AsSpan(0, 64 * bins), shrunk, "Grow then push keeps earlier columns");
+
+        Console.WriteLine("  PASS: HistoryLength shrink and grow keep the newest columns in chronological order");
+    }
+
+    private static void TestFftSizeChangeDropsHistoryWithoutThrowing()
+    {
+        // HistoryLength 64 keeps 64 x 4097 below RingBuffer.MaxCapacity for the 8192-point FFT.
+        var renderer = new SpectrogramRenderer(new ScopeTheme(), ColorMap.Viridis())
+        {
+            FftSize = 1024,
+            HistoryLength = 64,
+        };
+
+        for (int k = 0; k < 5; k++)
+        {
+            renderer.PushSamples(AmplitudeFrame(1024, 0.5f));
+        }
+
+        if (renderer.SnapshotMagnitudeHistory().Length != 5 * (1024 / 2 + 1))
+        {
+            throw new InvalidOperationException("FFT resize precondition: expected 5 stored columns before resize.");
+        }
+
+        renderer.FftSize = 8192;
+        if (renderer.SnapshotMagnitudeHistory().Length != 0)
+        {
+            throw new InvalidOperationException("FFT resize: history must be empty after an FftSize change.");
+        }
+
+        renderer.PushSamples(AmplitudeFrame(8192, 0.5f));
+        if (renderer.SnapshotMagnitudeHistory().Length != 8192 / 2 + 1)
+        {
+            throw new InvalidOperationException("FFT resize: one new 8192-point column should be the only stored column.");
+        }
+
+        Console.WriteLine("  PASS: FftSize change to 8192 does not throw and drops the magnitude history");
     }
 }

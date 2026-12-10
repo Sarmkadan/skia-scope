@@ -16,8 +16,8 @@ public sealed class SpectrogramRenderer : IScopeRenderer
 {
     private readonly ScopeTheme _theme;
     private readonly ColorMap _colorMap;
-    private readonly RingBuffer _magnitudeBuffer;
-    private readonly RingBuffer _timeBuffer;
+    private RingBuffer _magnitudeBuffer;
+    private RingBuffer _timeBuffer;
     private int _historyLength = 512;
     private int _fftSize = 1024;
     private FftWindow _fftWindow = FftWindow.Hann;
@@ -86,7 +86,7 @@ public sealed class SpectrogramRenderer : IScopeRenderer
             if (value != _historyLength)
             {
                 _historyLength = Math.Clamp(value, 64, 4096);
-                ResizeBuffers();
+                ResizeBuffers(fftSizeChanged: false);
             }
         }
     }
@@ -115,7 +115,7 @@ public sealed class SpectrogramRenderer : IScopeRenderer
                     diagnosticMessage(string.Format(CultureInfo.InvariantCulture,
                         "event=fft_resize old={0} new={1}", oldFftSize, _fftSize));
                 }
-                ResizeBuffers();
+                ResizeBuffers(fftSizeChanged: true);
             }
         }
     }
@@ -254,9 +254,13 @@ public sealed class SpectrogramRenderer : IScopeRenderer
     }
 
     /// <summary>
-    /// Resizes the internal buffers when HistoryLength or FftSize changes.
+    /// Rebuilds the magnitude and time buffers when HistoryLength or FftSize changes.
     /// </summary>
-    private void ResizeBuffers()
+    /// <param name="fftSizeChanged">
+    /// True when FftSize changed: the bin count differs, so the stored history is dropped.
+    /// False when only HistoryLength changed: the newest columns are kept, oldest first.
+    /// </param>
+    private void ResizeBuffers(bool fftSizeChanged)
     {
         int oldMagnitudeCapacity = _magnitudeBuffer.Capacity;
         int oldTimeCapacity = _timeBuffer.Capacity;
@@ -272,51 +276,69 @@ public sealed class SpectrogramRenderer : IScopeRenderer
                 oldMagnitudeCapacity, newMagnitudeBuffer.Capacity, oldTimeCapacity, newTimeBuffer.Capacity));
         }
 
-        // Copy old data if possible
-        int oldMagnitudeCount = Math.Min(_magnitudeBuffer.Count / _magnitudeBins, newMagnitudeBuffer.Capacity / newMagnitudeBins);
-        if (oldMagnitudeCount > 0)
+        if (fftSizeChanged)
         {
-            Span<float> oldMagnitudes = stackalloc float[_magnitudeBins];
-            for (int i = 0; i < oldMagnitudeCount; i++)
+            // Each stored column holds the old bin count, so it cannot be reinterpreted for the new FFT size.
+            // The time buffer holds one entry per column, so its count is the number of dropped columns.
+            if (diagnosticMessage != null)
             {
-                _magnitudeBuffer.ReadLatest(oldMagnitudes);
-                newMagnitudeBuffer.Write(oldMagnitudes);
+                diagnosticMessage(string.Format(CultureInfo.InvariantCulture,
+                    "event=magnitude_history_dropped reason=fft_size_change dropped_columns={0}", _timeBuffer.Count));
             }
         }
-
-        int oldTimeCount = Math.Min(_timeBuffer.Count, newTimeBuffer.Capacity);
-        if (oldTimeCount > 0)
+        else
         {
-            Span<float> oldTime = stackalloc float[1];
-            for (int i = 0; i < oldTimeCount; i++)
-            {
-                _timeBuffer.ReadLatest(oldTime);
-                newTimeBuffer.Write(oldTime);
-            }
+            CopyNewestColumns(_magnitudeBuffer, newMagnitudeBuffer, _magnitudeBins);
+            CopyNewestColumns(_timeBuffer, newTimeBuffer, 1);
         }
 
-        // Replace buffers
         _magnitudeBins = newMagnitudeBins;
-        _magnitudeBuffer.Clear();
-        _timeBuffer.Clear();
-
-        // Copy data back
-        Span<float> tempMag = stackalloc float[newMagnitudeBins];
-        for (int i = 0; i < newMagnitudeBuffer.Count / newMagnitudeBins; i++)
-        {
-            newMagnitudeBuffer.ReadLatest(tempMag);
-            _magnitudeBuffer.Write(tempMag);
-        }
-        Span<float> tempTime = stackalloc float[1];
-        for (int i = 0; i < newTimeBuffer.Count; i++)
-        {
-            newTimeBuffer.ReadLatest(tempTime);
-            _timeBuffer.Write(tempTime);
-        }
+        _magnitudeBuffer = newMagnitudeBuffer;
+        _timeBuffer = newTimeBuffer;
 
         // Reinitialize bitmap with new dimensions
         InitializeBitmap();
         _bitmapNeedsFullRedraw = true;
+    }
+
+    /// <summary>
+    /// Copies the newest columns from <paramref name="source"/> into <paramref name="destination"/> in chronological order.
+    /// </summary>
+    /// <param name="source">The buffer to read from. It is not modified.</param>
+    /// <param name="destination">The empty buffer to write to. Its capacity limits how many columns are copied.</param>
+    /// <param name="valuesPerColumn">The number of values stored per column (the bin count, or 1 for the time buffer).</param>
+    private static void CopyNewestColumns(RingBuffer source, RingBuffer destination, int valuesPerColumn)
+    {
+        int columns = Math.Min(source.Count / valuesPerColumn, destination.Capacity / valuesPerColumn);
+        int valueCount = columns * valuesPerColumn;
+        if (valueCount == 0)
+        {
+            return;
+        }
+
+        float[] rented = ArrayPool<float>.Shared.Rent(valueCount);
+        try
+        {
+            // A single read returns the newest valueCount values, oldest first, so column order is preserved.
+            Span<float> newest = rented.AsSpan(0, valueCount);
+            source.ReadLatest(newest);
+            destination.Write(newest);
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(rented);
+        }
+    }
+
+    /// <summary>
+    /// Returns a copy of the stored magnitude history, oldest column first.
+    /// </summary>
+    /// <returns>An array of <c>columns × magnitude bins</c> values, or an empty array when no columns are stored.</returns>
+    internal float[] SnapshotMagnitudeHistory()
+    {
+        float[] snapshot = new float[_magnitudeBuffer.Count];
+        _magnitudeBuffer.ReadLatest(snapshot);
+        return snapshot;
     }
 
     /// <summary>
