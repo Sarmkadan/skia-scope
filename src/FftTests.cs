@@ -23,6 +23,8 @@ public static class FftTests
         TestSingleSampleInput();
         TestNonPowerOfTwoLengthInput();
         TestWindowedPureToneLeakage();
+        TestGetWindowCoefficientsMatchesTransformWindow();
+        TestBlackmanWindowShape();
         TestPreCancelledTokenThrows();
         TestNormalTokenMatchesNonTokenOutput();
 
@@ -466,7 +468,7 @@ var magnitudesHann = fftHann.ComputeMagnitudeSpectrum(samples);
         }
 
         // Test with Blackman-Harris window - should have even lower leakage
-        var fftBlackmanHarris = new Fft(1024, FftWindow.Hamming);
+        var fftBlackmanHarris = new Fft(1024, FftWindow.Blackman);
 var magnitudesBlackmanHarris = fftBlackmanHarris.ComputeMagnitudeSpectrum(samples);
         float maxMagnitudeBlackmanHarris = 0.0f;
         int maxBinBlackmanHarris = 0;
@@ -503,6 +505,68 @@ var magnitudesBlackmanHarris = fftBlackmanHarris.ComputeMagnitudeSpectrum(sample
         }
 
         Console.WriteLine(" ✓ Windowed pure tone spectral leakage");
+    }
+
+    private static void TestGetWindowCoefficientsMatchesTransformWindow()
+    {
+        Console.WriteLine(" Testing GetWindowCoefficients matches the transform window...");
+
+        const int size = 64;
+        const float tolerance = 1e-5f;
+
+        foreach (FftWindow window in Enum.GetValues<FftWindow>())
+        {
+            var fft = new Fft(size, window);
+            float[] coefficients = fft.GetWindowCoefficients(window);
+
+            if (coefficients.Length != size)
+            {
+                throw new Exception($"{window}: expected {size} coefficients, got {coefficients.Length}");
+            }
+
+            // A unit impulse at index i produces a flat spectrum whose DC bin equals the window value at i.
+            var impulse = new float[size];
+            for (int i = 0; i < size; i++)
+            {
+                impulse[i] = 1.0f;
+                float dc = fft.ComputeMagnitudeSpectrum(impulse)[0];
+                impulse[i] = 0.0f;
+
+                if (MathF.Abs(dc - MathF.Abs(coefficients[i])) > tolerance)
+                {
+                    throw new Exception(
+                        $"{window}: coefficient[{i}] = {coefficients[i]}, transform applied {dc}");
+                }
+            }
+        }
+
+        Console.WriteLine(" ✓ GetWindowCoefficients matches the transform window");
+    }
+
+    private static void TestBlackmanWindowShape()
+    {
+        Console.WriteLine(" Testing Blackman window shape...");
+
+        const int size = 1024;
+        float[] coefficients = new Fft(size, FftWindow.Blackman).GetWindowCoefficients(FftWindow.Blackman);
+
+        if (MathF.Abs(coefficients[0]) > 1e-4f)
+        {
+            throw new Exception($"Blackman window should be ~0 at the first sample, got {coefficients[0]}");
+        }
+
+        if (MathF.Abs(coefficients[size - 1]) > 1e-4f)
+        {
+            throw new Exception($"Blackman window should be ~0 at the last sample, got {coefficients[size - 1]}");
+        }
+
+        // Size is even, so index size/2 is the closest sample to the centre.
+        if (MathF.Abs(coefficients[size / 2] - 1.0f) > 1e-3f)
+        {
+            throw new Exception($"Blackman window should be ~1 at the centre, got {coefficients[size / 2]}");
+        }
+
+        Console.WriteLine(" ✓ Blackman window shape");
     }
 
     private static void TestPreCancelledTokenThrows()

@@ -1,5 +1,4 @@
 using System;
-using System.Buffers;
 using System.Text.Json.Serialization;
 using System.Threading;
 
@@ -149,23 +148,9 @@ public sealed class Fft
             throw new ArgumentException("Input samples cannot be empty", nameof(samples));
         }
 
-        // Rent a buffer from the shared pool to avoid a per‑call allocation.
-        var rented = ArrayPool<float>.Shared.Rent(Size / 2 + 1);
-        try
-        {
-            var resultSpan = rented.AsSpan(0, Size / 2 + 1);
-            ComputeMagnitudeSpectrum(samples, resultSpan, ct);
-
-            // Return a correctly sized array to the caller.
-            var result = new float[Size / 2 + 1];
-            resultSpan.CopyTo(result);
-            return result;
-        }
-        finally
-        {
-            // Return the rented buffer; the caller has its own copy.
-            ArrayPool<float>.Shared.Return(rented);
-        }
+        var magnitudes = new float[Size / 2 + 1];
+        ComputeMagnitudeSpectrum(samples, magnitudes, ct);
+        return magnitudes;
     }
 
     /// <summary>
@@ -398,48 +383,60 @@ public sealed class Fft
     /// Pre‑computes window coefficients for the configured window type.
     /// </summary>
     private void PrecomputeWindowCoefficients()
+        => FillWindow(_windowType, _windowCoefficients);
+
+    /// <summary>
+    /// Fills <paramref name="coefficients"/> with the window function values for a transform of
+    /// length <c>coefficients.Length</c>.
+    /// </summary>
+    /// <param name="window">The window function type.</param>
+    /// <param name="coefficients">The span to write coefficients into; its length is the transform size.</param>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="window"/> is not a valid <see cref="FftWindow"/> value.
+    /// </exception>
+    private static void FillWindow(FftWindow window, Span<float> coefficients)
     {
-        switch (_windowType)
+        int size = coefficients.Length;
+        int denominator = Math.Max(size - 1, 1);
+
+        switch (window)
         {
             case FftWindow.None:
                 // Rectangular window – all coefficients are 1.0
-                for (int i = 0; i < Size; i++)
-                {
-                    _windowCoefficients[i] = 1.0f;
-                }
+                coefficients.Fill(1.0f);
                 break;
 
             case FftWindow.Hann:
-                // Hann window: w(n) = 0.5 · (1 - cos(2πn/(N‑1))) for n = 0 … N‑1
-                for (int i = 0; i < Size; i++)
+                // Hann window: w(n) = 0.5 · (1 - cos(2πn/(N‑1))) for n = 0 … N‑1
+                for (int i = 0; i < size; i++)
                 {
-                    float normalizedIndex = i / (float)Math.Max(Size - 1, 1);
-                    _windowCoefficients[i] = 0.5f - 0.5f * MathF.Cos(2f * MathF.PI * normalizedIndex);
+                    float normalizedIndex = i / (float)denominator;
+                    coefficients[i] = 0.5f - 0.5f * MathF.Cos(2f * MathF.PI * normalizedIndex);
                 }
                 break;
 
             case FftWindow.Hamming:
-                // Hamming window: w(n) = 0.54 - 0.46 · cos(2πn/(N‑1))
-                for (int i = 0; i < Size; i++)
+                // Hamming window: w(n) = 0.54 - 0.46 · cos(2πn/(N‑1))
+                for (int i = 0; i < size; i++)
                 {
-                    float normalizedIndex = i / (float)Math.Max(Size - 1, 1);
-                    _windowCoefficients[i] = 0.54f - 0.46f * MathF.Cos(2f * MathF.PI * normalizedIndex);
+                    float normalizedIndex = i / (float)denominator;
+                    coefficients[i] = 0.54f - 0.46f * MathF.Cos(2f * MathF.PI * normalizedIndex);
                 }
                 break;
 
             case FftWindow.Blackman:
-                // Blackman window: w(n) = 0.42 - 0.5 · cos(2πn/(N‑1)) + 0.08 · cos(4πn/(N‑1))
-                for (int i = 0; i < Size; i++)
+                // Blackman window: w(n) = 0.42 - 0.5 · cos(2πn/(N‑1)) + 0.08 · cos(4πn/(N‑1))
+                for (int i = 0; i < size; i++)
                 {
-                    float normalizedIndex = i / (float)Math.Max(Size - 1, 1);
-                    _windowCoefficients[i] = 0.42f
+                    float normalizedIndex = i / (float)denominator;
+                    coefficients[i] = 0.42f
                         - 0.5f * MathF.Cos(2f * MathF.PI * normalizedIndex)
                         + 0.08f * MathF.Cos(4f * MathF.PI * normalizedIndex);
                 }
                 break;
 
             default:
-                throw new ArgumentOutOfRangeException(nameof(_windowType), _windowType, "Unsupported window function");
+                throw new ArgumentOutOfRangeException(nameof(window), window, "Unsupported window function");
         }
     }
 
@@ -470,62 +467,16 @@ public sealed class Fft
     /// <remarks>
     /// Coefficients are computed on demand using the same formulas as the constructor's
     /// pre-computation. The returned array has length equal to <see cref="Size"/>.
-    /// Supported window types: <see cref="FftWindow.None"/> (rectangular, all 1.0),
-    /// <see cref="FftWindow.Hann"/>, <see cref="FftWindow.Hamming"/>. <see cref="FftWindow.Blackman"/>
-    /// is not supported by this method (throws <see cref="ArgumentOutOfRangeException"/>).
     /// </remarks>
     /// <param name="window">The window function type. Must be a valid <see cref="FftWindow"/> value.</param>
     /// <returns>An array of window coefficients of length <see cref="Size"/>.</returns>
     /// <exception cref="ArgumentOutOfRangeException">
-    /// Thrown if <paramref name="window"/> is not a valid <see cref="FftWindow"/> value
-    /// or is <see cref="FftWindow.Blackman"/> (not implemented in this method).
+    /// Thrown if <paramref name="window"/> is not a valid <see cref="FftWindow"/> value.
     /// </exception>
     public float[] GetWindowCoefficients(FftWindow window)
     {
-        // Rent a buffer to avoid allocating a new array on every call.
-        var rented = ArrayPool<float>.Shared.Rent(Size);
-        try
-        {
-            var coefficients = rented.AsSpan(0, Size);
-
-            switch (window)
-            {
-                case FftWindow.None:
-                    for (int i = 0; i < Size; i++)
-                    {
-                        coefficients[i] = 1.0f;
-                    }
-                    break;
-
-                case FftWindow.Hann:
-                    for (int i = 0; i < Size; i++)
-                    {
-                        float normalizedIndex = i / (float)Math.Max(Size - 1, 1);
-                        coefficients[i] = 0.5f - 0.5f * MathF.Cos(2f * MathF.PI * normalizedIndex);
-                    }
-                    break;
-
-                case FftWindow.Hamming:
-                    for (int i = 0; i < Size; i++)
-                    {
-                        float normalizedIndex = i / (float)Math.Max(Size - 1, 1);
-                        coefficients[i] = 0.54f - 0.46f * MathF.Cos(2f * MathF.PI * normalizedIndex);
-                    }
-                    break;
-
-                default:
-                    throw new ArgumentOutOfRangeException(nameof(window), window, "Unsupported window function");
-            }
-
-            // Return a correctly sized array to the caller.
-            var result = new float[Size];
-            coefficients.CopyTo(result);
-            return result;
-        }
-        finally
-        {
-            // Return the rented buffer to the pool.
-            ArrayPool<float>.Shared.Return(rented);
-        }
+        var coefficients = new float[Size];
+        FillWindow(window, coefficients);
+        return coefficients;
     }
 }
