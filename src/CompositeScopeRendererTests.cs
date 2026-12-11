@@ -20,6 +20,12 @@ public static class CompositeScopeRendererTests
         TestFrameLogsStartAndFinish();
         TestChildFailureLogsWarningAndRethrows();
         TestDisabledLoggerRecordsNothing();
+        TestDisabledLayersReceiveNoPushOrRender();
+        TestThemeAndSampleRatePropagateToExistingLayers();
+        TestAddRendererAppliesCurrentThemeAndSampleRate();
+        TestMoveRendererRejectsOutOfRangeIndex();
+        TestMoveRendererIgnoresUnknownRenderer();
+        TestOscilloscopeLayerRendersLikeDirectRender();
 
         Console.WriteLine("All CompositeScopeRendererTests passed successfully.");
     }
@@ -178,6 +184,196 @@ public static class CompositeScopeRendererTests
         Console.WriteLine(" ✓ Disabled logger records no events");
     }
 
+    private static void TestDisabledLayersReceiveNoPushOrRender()
+    {
+        Console.WriteLine(" Testing disabled layers receive neither PushSamples nor Render...");
+
+        var composite = new CompositeScopeRenderer(new ScopeTheme());
+        var enabled = new CountingRenderer("enabled");
+        var disabled = new CountingRenderer("disabled");
+        composite.AddRenderer(enabled);
+        composite.AddRenderer(disabled, enabled: false);
+
+        var samples = new float[] { 0.1f, -0.2f, 0.3f, -0.4f };
+        using var bitmap = new SKBitmap(10, 10);
+        using var canvas = new SKCanvas(bitmap);
+
+        composite.PushSamples(samples);
+        composite.Render(canvas, SKRect.Create(10, 10));
+
+        AssertEqual(1, enabled.PushCount, "enabled child push count");
+        AssertEqual(1, enabled.RenderCount, "enabled child render count");
+        AssertEqual(0, disabled.PushCount, "disabled child push count");
+        AssertEqual(0, disabled.RenderCount, "disabled child render count");
+
+        composite.SetEnabled(disabled, true);
+        composite.PushSamples(samples);
+        composite.Render(canvas, SKRect.Create(10, 10));
+
+        AssertEqual(2, enabled.PushCount, "enabled child push count after second frame");
+        AssertEqual(2, enabled.RenderCount, "enabled child render count after second frame");
+        AssertEqual(1, disabled.PushCount, "re-enabled child push count");
+        AssertEqual(1, disabled.RenderCount, "re-enabled child render count");
+
+        Console.WriteLine(" ✓ Disabled layers receive no samples or renders until re-enabled");
+    }
+
+    private static void TestThemeAndSampleRatePropagateToExistingLayers()
+    {
+        Console.WriteLine(" Testing theme and sample rate propagate to existing layers...");
+
+        var composite = new CompositeScopeRenderer(new ScopeTheme());
+        var first = new CountingRenderer("first");
+        var second = new CountingRenderer("second");
+        composite.AddRenderer(first);
+        composite.AddRenderer(second, enabled: false);
+
+        var theme = new ScopeTheme();
+        composite.Theme = theme;
+        composite.SampleRate = 48000;
+
+        AssertSame(theme, first.Theme, "first child theme");
+        AssertSame(theme, second.Theme, "disabled child theme");
+        AssertEqual(48000, first.SampleRate, "first child sample rate");
+        AssertEqual(48000, second.SampleRate, "disabled child sample rate");
+
+        var newerTheme = new ScopeTheme();
+        composite.Theme = newerTheme;
+        composite.SampleRate = 44100;
+
+        AssertSame(newerTheme, first.Theme, "first child theme after second change");
+        AssertSame(newerTheme, second.Theme, "disabled child theme after second change");
+        AssertEqual(44100, first.SampleRate, "first child sample rate after second change");
+        AssertEqual(44100, second.SampleRate, "disabled child sample rate after second change");
+
+        Console.WriteLine(" ✓ Theme and sample rate changes reach every existing layer, enabled or not");
+    }
+
+    private static void TestAddRendererAppliesCurrentThemeAndSampleRate()
+    {
+        Console.WriteLine(" Testing AddRenderer applies current theme and sample rate...");
+
+        var composite = new CompositeScopeRenderer(new ScopeTheme());
+        var theme = new ScopeTheme();
+        composite.Theme = theme;
+        composite.SampleRate = 44100;
+
+        var added = new CountingRenderer("added");
+        composite.AddRenderer(added);
+
+        AssertSame(theme, added.Theme, "added child theme");
+        AssertEqual(44100, added.SampleRate, "added child sample rate");
+
+        Console.WriteLine(" ✓ A renderer added after theme and sample rate are set receives both immediately");
+    }
+
+    private static void TestMoveRendererRejectsOutOfRangeIndex()
+    {
+        Console.WriteLine(" Testing MoveRenderer rejects out-of-range indexes...");
+
+        var composite = new CompositeScopeRenderer(new ScopeTheme());
+        var a = new CountingRenderer("a");
+        composite.AddRenderer(a);
+        composite.AddRenderer(new CountingRenderer("b"));
+
+        AssertThrows<ArgumentOutOfRangeException>(() => composite.MoveRenderer(a, 2), "index equal to layer count");
+        AssertThrows<ArgumentOutOfRangeException>(() => composite.MoveRenderer(a, -1), "negative index");
+
+        Console.WriteLine(" ✓ MoveRenderer throws ArgumentOutOfRangeException for indexes outside the layer range");
+    }
+
+    private static void TestMoveRendererIgnoresUnknownRenderer()
+    {
+        Console.WriteLine(" Testing MoveRenderer silently ignores an unknown renderer...");
+
+        var order = new List<string>();
+        var composite = new CompositeScopeRenderer(new ScopeTheme());
+        composite.AddRenderer(new CountingRenderer("a", () => order.Add("a")));
+        composite.AddRenderer(new CountingRenderer("b", () => order.Add("b")));
+
+        var unknown = new CountingRenderer("unknown");
+        composite.MoveRenderer(unknown, 0);
+
+        using var bitmap = new SKBitmap(10, 10);
+        using var canvas = new SKCanvas(bitmap);
+        composite.Render(canvas, SKRect.Create(10, 10));
+
+        AssertEqual("a,b", string.Join(",", order), "render order after unknown move");
+        AssertEqual(0, unknown.RenderCount, "unknown renderer render count");
+
+        Console.WriteLine(" ✓ MoveRenderer with an unknown renderer leaves the order unchanged and does not throw");
+    }
+
+    private static void TestOscilloscopeLayerRendersLikeDirectRender()
+    {
+        Console.WriteLine(" Testing OscilloscopeRenderer layer renders the same as a direct render...");
+
+        var samples = new float[512];
+        for (int i = 0; i < samples.Length; i += 2)
+        {
+            double phase = (i / 2) * 0.1;
+            samples[i] = (float)Math.Sin(phase);
+            samples[i + 1] = (float)Math.Cos(phase);
+        }
+
+        // OscilloscopeRenderer rejects a zero sample rate, so set one before the layer is added.
+        var composite = new CompositeScopeRenderer(new ScopeTheme());
+        composite.SampleRate = 48000;
+        var layered = new OscilloscopeRenderer(new ScopeTheme());
+        composite.AddRenderer(layered);
+        composite.PushSamples(samples);
+
+        var direct = new OscilloscopeRenderer(new ScopeTheme()) { SampleRate = 48000 };
+        direct.PushSamples(samples);
+
+        var bounds = SKRect.Create(200, 100);
+        using var viaComposite = new SKBitmap(200, 100);
+        using var viaDirect = new SKBitmap(200, 100);
+        using (var canvas = new SKCanvas(viaComposite))
+        {
+            composite.Render(canvas, bounds);
+        }
+
+        using (var canvas = new SKCanvas(viaDirect))
+        {
+            direct.Render(canvas, bounds);
+        }
+
+        if (!Array.Exists(viaDirect.Bytes, b => b != 0))
+        {
+            throw new Exception("oscilloscope layer: direct render drew nothing, the check would be meaningless.");
+        }
+
+        if (!viaComposite.Bytes.AsSpan().SequenceEqual(viaDirect.Bytes))
+        {
+            throw new Exception("oscilloscope layer: composite output differs from direct oscilloscope render.");
+        }
+
+        Console.WriteLine(" ✓ Oscilloscope layer output through the composite matches a direct render");
+    }
+
+    private static void AssertSame<T>(T expected, T actual, string message) where T : class
+    {
+        if (!ReferenceEquals(expected, actual))
+        {
+            throw new Exception($"{message}: expected the same instance.");
+        }
+    }
+
+    private static void AssertThrows<TException>(Action action, string label) where TException : Exception
+    {
+        try
+        {
+            action();
+        }
+        catch (TException)
+        {
+            return;
+        }
+
+        throw new Exception($"{label}: expected {typeof(TException).Name}.");
+    }
+
     private static void AssertThrowsCancelled(Action action, string label)
     {
         try
@@ -212,12 +408,14 @@ public static class CompositeScopeRendererTests
         }
 
         public string Name { get; }
+        public int PushCount { get; private set; }
         public int RenderCount { get; private set; }
         public ScopeTheme Theme { get; set; } = new ScopeTheme();
         public int SampleRate { get; set; }
 
         public void PushSamples(ReadOnlySpan<float> samples)
         {
+            PushCount++;
         }
 
         public void Render(SKCanvas canvas, SKRect bounds)
